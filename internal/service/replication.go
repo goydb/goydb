@@ -412,3 +412,9 @@ func (c *Replication) CancelAll() {
 		delete(c.active, id)
 	}
 }
+
+// Serve implements supervisor.Service. Run only returns on cancellation.
+func (c *Replication) Serve(ctx context.Context) error {
+	c.Run(ctx)
+	return ctx.Err()
+}

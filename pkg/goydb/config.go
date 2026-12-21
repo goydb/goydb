@@ -17,6 +17,7 @@ import (
 	"github.com/goydb/goydb/internal/controller"
 	"github.com/goydb/goydb/internal/handler"
 	"github.com/goydb/goydb/internal/service"
+	"github.com/goydb/goydb/internal/supervisor"
 	"github.com/goydb/goydb/pkg/model"
 	"github.com/goydb/goydb/pkg/public"
 )
@@ -127,12 +128,12 @@ func (c *Config) BuildDatabase() (*Goydb, error) {
 		Storage: s,
 		Logger:  logger.With("component", "task"),
 	}
-	go tc.Run(context.Background())
+	supervisor.Go(context.Background(), logger, "task", tc)
 	replication := &service.Replication{
 		Storage: s,
 		Logger:  logger.With("component", "replication"),
 	}
-	go replication.Run(context.Background())
+	supervisor.Go(context.Background(), logger, "replication", replication)
 	gdb.Storage = s
 	gdb.Config = cs
 

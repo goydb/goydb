@@ -3,6 +3,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -88,19 +89,19 @@ func NewWriteTransaction(ex execer, cache *bucketCache) *WriteTransaction {
 }
 
 func (t *WriteTransaction) EnsureBucket(bucket []byte) {
-	t.opLog = append(t.opLog, op{code: opEnsureBucket, bucket: bucket})
+	t.opLog = append(t.opLog, op{code: opEnsureBucket, bucket: bytes.Clone(bucket)})
 }
 
 func (t *WriteTransaction) DeleteBucket(bucket []byte) {
-	t.opLog = append(t.opLog, op{code: opDeleteBucket, bucket: bucket})
+	t.opLog = append(t.opLog, op{code: opDeleteBucket, bucket: bytes.Clone(bucket)})
 }
 
 func (t *WriteTransaction) Put(bucket, k, v []byte) {
-	t.opLog = append(t.opLog, op{code: opPut, bucket: bucket, k: k, v: v})
+	t.opLog = append(t.opLog, op{code: opPut, bucket: bytes.Clone(bucket), k: bytes.Clone(k), v: bytes.Clone(v)})
 }
 
 func (t *WriteTransaction) PutWithSequence(bucket, k, v []byte, fn port.KeyWithSeq) {
-	t.opLog = append(t.opLog, op{code: opPutWithSequence, bucket: bucket, k: k, v: v, keyWithSeq: fn})
+	t.opLog = append(t.opLog, op{code: opPutWithSequence, bucket: bytes.Clone(bucket), k: bytes.Clone(k), v: bytes.Clone(v), keyWithSeq: fn})
 }
 
 // PutWithReusedSequence reuses t.seq from the immediately preceding
@@ -110,11 +111,11 @@ func (t *WriteTransaction) PutWithSequence(bucket, k, v []byte, fn port.KeyWithS
 // back-to-back and depend on the reuse. Both the increment and the reuse
 // happen at replay time (see Commit), not when the op is queued.
 func (t *WriteTransaction) PutWithReusedSequence(bucket, k, v []byte, fn port.KeyWithSeq) {
-	t.opLog = append(t.opLog, op{code: opPutWithReusedSequence, bucket: bucket, k: k, v: v, keyWithSeq: fn})
+	t.opLog = append(t.opLog, op{code: opPutWithReusedSequence, bucket: bytes.Clone(bucket), k: bytes.Clone(k), v: bytes.Clone(v), keyWithSeq: fn})
 }
 
 func (t *WriteTransaction) Delete(bucket, k []byte) {
-	t.opLog = append(t.opLog, op{code: opDelete, bucket: bucket, k: k})
+	t.opLog = append(t.opLog, op{code: opDelete, bucket: bytes.Clone(bucket), k: bytes.Clone(k)})
 }
 
 // Commit replays the op log against ex (the dedicated write-pool connection
