@@ -110,3 +110,9 @@ func (c Task) ProcessTask(ctx context.Context, task *model.Task) error {
 
 	return nil
 }
+
+// Serve implements supervisor.Service. Run only returns on cancellation.
+func (c Task) Serve(ctx context.Context) error {
+	c.Run(ctx)
+	return ctx.Err()
+}

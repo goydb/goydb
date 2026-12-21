@@ -1,6 +1,7 @@
 package bbolt
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -50,32 +51,35 @@ func NewWriteTransaction(readTx *bbolt.Tx, logger port.Logger) *WriteTransaction
 func (t *WriteTransaction) EnsureBucket(bucket []byte) {
 	t.opLog = append(t.opLog, op{
 		code: opEnsureBucket,
-		arg1: bucket,
+		arg1: bytes.Clone(bucket),
 	})
 }
 
 func (t *WriteTransaction) DeleteBucket(bucket []byte) {
 	t.opLog = append(t.opLog, op{
 		code: opDeleteBucket,
-		arg1: bucket,
+		arg1: bytes.Clone(bucket),
 	})
 }
 
+// Queued slices are copied: keys/values from a bbolt cursor point into the
+// memory map and are invalid after the next write or remap, but ops are
+// only replayed in Commit.
 func (t *WriteTransaction) Put(bucket, k, v []byte) {
 	t.opLog = append(t.opLog, op{
 		code: opPut,
-		arg1: bucket,
-		arg2: k,
-		arg3: v,
+		arg1: bytes.Clone(bucket),
+		arg2: bytes.Clone(k),
+		arg3: bytes.Clone(v),
 	})
 }
 
 func (t *WriteTransaction) PutWithSequence(bucket, k, v []byte, fn port.KeyWithSeq) {
 	t.opLog = append(t.opLog, op{
 		code:       opPutWithSequence,
-		arg1:       bucket,
-		arg2:       k,
-		arg3:       v,
+		arg1:       bytes.Clone(bucket),
+		arg2:       bytes.Clone(k),
+		arg3:       bytes.Clone(v),
 		keyWithSeq: fn,
 	})
 }
@@ -83,9 +87,9 @@ func (t *WriteTransaction) PutWithSequence(bucket, k, v []byte, fn port.KeyWithS
 func (t *WriteTransaction) PutWithReusedSequence(bucket, k, v []byte, fn port.KeyWithSeq) {
 	t.opLog = append(t.opLog, op{
 		code:       opPutWithReusedSequence,
-		arg1:       bucket,
-		arg2:       k,
-		arg3:       v,
+		arg1:       bytes.Clone(bucket),
+		arg2:       bytes.Clone(k),
+		arg3:       bytes.Clone(v),
 		keyWithSeq: fn,
 	})
 }
@@ -93,8 +97,8 @@ func (t *WriteTransaction) PutWithReusedSequence(bucket, k, v []byte, fn port.Ke
 func (t *WriteTransaction) Delete(bucket, k []byte) {
 	t.opLog = append(t.opLog, op{
 		code: opDelete,
-		arg1: bucket,
-		arg2: k,
+		arg1: bytes.Clone(bucket),
+		arg2: bytes.Clone(k),
 	})
 }
 
