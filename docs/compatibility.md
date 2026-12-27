@@ -83,7 +83,7 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 | GET/POST | `/{db}/_design_docs` | **Yes** | Design-doc listing with POST `keys` body, `include_docs`, `update_seq`, and `_all_docs`-compatible query params |
 | POST | `/{db}/_all_docs/queries` | **Yes** | Multi-query: accepts `queries` array, returns `results` array |
 | POST | `/{db}/_design_docs/queries` | **Yes** | Multi-query for design docs |
-| POST | `/{db}/_bulk_get` | **Yes** | Bulk document retrieval by ID/rev |
+| POST | `/{db}/_bulk_get` | **Yes** | Bulk document retrieval by ID/rev; supports `revs`, `latest`, `attachments`; without `rev` only the winning revision is returned |
 | PUT/POST | `/{db}/_bulk_docs` | **Partially** | Supports `docs`, `new_edits`; `new_edits=false` creates proper conflict leaves in `doc_leaves` bucket with CouchDB-compatible winner selection (highest generation, then lexicographic hash); per-document `error`/`reason` fields returned on conflict or not-found; missing `all_or_nothing` (deprecated) |
 | POST | `/{db}/_find` | **Yes** | Supports `selector`, `limit`, `skip`, `bookmark`, `execution_stats`, `fields` projection, `sort` (asc/desc), `use_index` hint; equality conditions use Mango index when available; `r`, `q`, `conflicts`, `stable`, `update` accepted as single-node no-ops |
 | POST | `/{db}/_index` | **Yes** | Creates Mango (json) index in a design document; returns `result=created` or `result=exists` |
