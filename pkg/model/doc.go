@@ -102,6 +102,9 @@ func (doc *Document) UnmarshalJSON(data []byte) error {
 						if encoding, ok := attMap["encoding"].(string); ok {
 							att.Encoding = encoding
 						}
+						if data, ok := attMap["data"].(string); ok {
+							att.Data = data
+						}
 						doc.Attachments[name] = att
 					}
 				}
