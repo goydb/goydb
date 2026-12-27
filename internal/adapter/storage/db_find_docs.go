@@ -38,15 +38,15 @@ func (d *Database) FindDocs(ctx context.Context, query model.FindQuery) ([]*mode
 		}
 
 		if !hasSort {
-			i.SetSkip(int(query.Skip))
 			if query.Limit != 0 {
 				i.SetLimit(int(query.Limit))
 			}
 			if query.Bookmark != "" {
-				i.SetStartKey([]byte(query.Bookmark))
+				i.SetStartKey([]byte(query.Bookmark + "\x00")) // resume after the bookmark
 			}
 		}
 
+		skip := query.Skip
 		for doc := i.First(); i.Continue(); doc = i.Next() {
 			stats.TotalDocsExamined++
 
@@ -54,10 +54,14 @@ func (d *Database) FindDocs(ctx context.Context, query model.FindQuery) ([]*mode
 			if err != nil {
 				return fmt.Errorf("find failed: %w", err)
 			}
+			if ok && !hasSort && skip > 0 {
+				skip-- // skip applies to matching documents only
+				ok = false
+			}
 			if ok {
 				stats.ResultsReturned++
 				docs = append(docs, doc)
-			} else if !hasSort {
+			} else if !hasSort && query.Limit != 0 {
 				i.IncLimit()
 			}
 		}
@@ -70,6 +74,14 @@ func (d *Database) FindDocs(ctx context.Context, query model.FindQuery) ([]*mode
 
 	if hasSort {
 		query.SortDocuments(docs)
+		if query.Bookmark != "" {
+			for n, doc := range docs {
+				if doc.ID == query.Bookmark {
+					docs = docs[n+1:]
+					break
+				}
+			}
+		}
 		skip := query.Skip
 		if skip > len(docs) {
 			skip = len(docs)
@@ -108,7 +120,7 @@ func (d *Database) bestMangoIndex(query model.FindQuery) (*index.MangoIndex, []i
 		}
 	}
 
-	for key, idx := range d.indices {
+	for key, idx := range d.Indices() {
 		mi, ok := idx.(*index.MangoIndex)
 		if !ok {
 			continue
@@ -167,6 +179,9 @@ func (d *Database) findDocsViaIndex(
 
 	var docs []*model.Document
 	for _, id := range ids {
+		if query.Bookmark != "" && id <= query.Bookmark {
+			continue // ids are sorted, already returned by a previous page
+		}
 		doc, err := d.GetDocument(ctx, id)
 		if err != nil || doc == nil || doc.Deleted {
 			continue

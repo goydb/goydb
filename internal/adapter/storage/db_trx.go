@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/goydb/goydb/internal/adapter/index"
@@ -26,6 +28,9 @@ var ErrConflict = fmt.Errorf("rev doesn't match for update: %w", port.ErrConflic
 var ErrUnknownDatabase = errors.New("unknown database")
 var ErrUnknownEngine = errors.New("unknown storage engine")
 var ErrDatabaseUnavailable = errors.New("database unavailable")
+var ErrDatabaseExists = errors.New("database already exists")
+var ErrInvalidDatabaseName = errors.New("invalid database name")
+var ErrMissingRev = errors.New("replicated document has no valid _rev")
 
 type Transaction struct {
 	Database   *Database
@@ -39,6 +44,110 @@ type Transaction struct {
 	// *Database.PutDocument/PutDocumentForReplication/DeleteDocument
 	// convenience methods -- notifies registered change listeners.
 	notifications []*model.Document
+
+	// written tracks the documents written by this transaction. The engines
+	// don't make pending writes visible to reads, so without it a second write
+	// of a document would be based on outdated state.
+	written map[string]*writtenDoc
+	// writtenIDs contains the keys of written in the order of the first write
+	writtenIDs []string
+
+	// attRefs contains the pending attachment reference counts, for the same
+	// reason: several attachments may share a digest.
+	attRefs map[string]int64
+}
+
+// writtenDoc describes the changes of a transaction to one document.
+type writtenDoc struct {
+	// committed is the document before the transaction, nil if there was none.
+	committed *model.Document
+	// current is the winning revision after the last write.
+	current *model.Document
+	// merged is set if the write changed the leaves in a way that rules out
+	// another write in the same transaction.
+	merged bool
+	// reindex is set if the indices have to be updated.
+	reindex bool
+}
+
+// markWritten records that current replaces previous, which is the result of
+// currentDocument.
+func (tx *Transaction) markWritten(previous, current *model.Document) *writtenDoc {
+	w, ok := tx.written[current.ID]
+	if !ok {
+		w = &writtenDoc{committed: previous}
+		if tx.written == nil {
+			tx.written = make(map[string]*writtenDoc)
+		}
+		tx.written[current.ID] = w
+		tx.writtenIDs = append(tx.writtenIDs, current.ID)
+	}
+	// Copy, since the caller may modify the document for the next write.
+	c := *current
+	c.Data = maps.Clone(current.Data)
+	if c.Data == nil {
+		c.Data = make(map[string]interface{})
+	}
+	c.Data["_id"] = c.ID
+	c.Data["_rev"] = c.Rev
+	w.current = &c
+	return w
+}
+
+// currentDocument is like GetDocument but includes the writes of this
+// transaction. It fails with ErrAlreadyWritten if the document can't be written
+// again.
+func (tx *Transaction) currentDocument(ctx context.Context, docID string) (*model.Document, error) {
+	if w, ok := tx.written[docID]; ok {
+		if w.merged {
+			return nil, port.ErrAlreadyWritten
+		}
+		return w.current, nil
+	}
+	return tx.GetDocument(ctx, docID)
+}
+
+// updateIndices applies the changes of the transaction to the indices. This is
+// done once per document at the end: indices look up the entries to replace in
+// the committed state, so entries of intermediate revisions would remain.
+func (tx *Transaction) updateIndices(ctx context.Context) error {
+	for _, docID := range tx.writtenIDs {
+		w := tx.written[docID]
+		if !w.reindex {
+			continue
+		}
+		for _, idx := range tx.Database.Indices() {
+			if w.committed != nil {
+				if err := idx.DocumentDeleted(ctx, tx, w.committed); err != nil {
+					return err
+				}
+			}
+			if err := idx.DocumentStored(ctx, tx, w.current); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// addAttRef increments the reference count for digest by 1, taking previous
+// increments of this transaction into account.
+func (tx *Transaction) addAttRef(digest string) error {
+	key := digestHex(digest)
+	count, ok := tx.attRefs[key]
+	if !ok {
+		var err error
+		count, err = readAttRef(tx, key)
+		if err != nil {
+			return err
+		}
+	}
+	if tx.attRefs == nil {
+		tx.attRefs = make(map[string]int64)
+	}
+	tx.attRefs[key] = count + 1
+	tx.Put(model.AttRefsBucket, []byte(key), encodeRef(count+1))
+	return nil
 }
 
 // trackNotify records doc to be announced via NotifyDocumentUpdate after the
@@ -138,14 +247,20 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 	}()
 
 	// verify that the transaction is valid for update
-	oldDoc, err := tx.GetDocument(ctx, doc.ID)
+	oldDoc, err := tx.currentDocument(ctx, doc.ID)
+	if errors.Is(err, port.ErrAlreadyWritten) {
+		return "", ErrConflict
+	}
+	if err != nil {
+		return "", err
+	}
 	// CouchDB (couch_db:prep_and_validate_update) accepts a write that carries
 	// no revision when the stored document is a tombstone: the new edit extends
 	// the deleted leaf instead of conflicting. A write that does carry a
 	// revision must still match.
 	_, hasRev := doc.Revision()
 	var recreateDeleted bool
-	if err == nil && oldDoc != nil { // find if there is already a document
+	if oldDoc != nil { // find if there is already a document
 		recreateDeleted = oldDoc.Deleted && !hasRev
 		if !recreateDeleted && !oldDoc.ValidUpdateRevision(doc) {
 			return "", ErrConflict
@@ -169,6 +284,7 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		if err != nil {
 			return
 		}
+		tx.markWritten(oldDoc, doc)
 
 		return
 	}
@@ -204,16 +320,6 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		doc.RevHistory = doc.RevHistory[:1000]
 	}
 
-	if oldDoc != nil {
-		// maintain indices - remove old value
-		for _, index := range tx.Database.Indices() {
-			err := index.DocumentDeleted(ctx, tx, oldDoc)
-			if err != nil {
-				return "", err
-			}
-		}
-	}
-
 	err = tx.PutRaw(ctx, []byte(doc.ID), doc)
 	if err != nil {
 		return
@@ -232,13 +338,7 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		}
 	}
 
-	// maintain Indices - add new value
-	for _, index := range tx.Database.Indices() {
-		err = index.DocumentStored(ctx, tx, doc)
-		if err != nil {
-			return
-		}
-	}
+	tx.markWritten(oldDoc, doc).reindex = true
 
 	return
 }
@@ -312,14 +412,28 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 		}
 	}()
 
-	oldDoc, err := tx.GetDocument(ctx, doc.ID)
-	if err == nil && oldDoc != nil {
-		oldRev, _ := oldDoc.Revision()
-		newRev, _ := doc.Revision()
-		if oldRev == newRev {
-			return nil // already have this revision
-		}
+	rev, _ := doc.Revision()
+	if gen, hash, ok := strings.Cut(rev, "-"); !ok || hash == "" {
+		return ErrMissingRev
+	} else if _, err := strconv.ParseUint(gen, 10, 31); err != nil {
+		return ErrMissingRev
 	}
+	doc.Rev = rev
+
+	oldDoc, err := tx.GetDocument(ctx, doc.ID)
+	if err != nil {
+		return err
+	}
+	// Nothing to do if the revision is already known. This includes ancestors:
+	// storing them again would turn them into conflicting leaves.
+	if oldDoc != nil && oldDoc.HasRevision(rev) {
+		return nil
+	}
+	if _, ok := tx.written[doc.ID]; ok {
+		return port.ErrAlreadyWritten
+	}
+	written := tx.markWritten(oldDoc, doc)
+	written.merged = true
 
 	// Build RevHistory from _revisions if the peer supplied it.
 	if revsData, ok := doc.Data["_revisions"]; ok {
@@ -383,7 +497,7 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 			}
 		}
 		// Track the reference count within the transaction.
-		if err := incAttRef(tx, digest); err != nil {
+		if err := tx.addAttRef(digest); err != nil {
 			return err
 		}
 		// Replace inline entry with a stub.
@@ -444,13 +558,6 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 		currentWinnerRev = oldDoc.Rev
 	}
 	if winnerDoc != nil && winner != currentWinnerRev {
-		if oldDoc != nil {
-			for _, idx := range tx.Database.Indices() {
-				if err := idx.DocumentDeleted(ctx, tx, oldDoc); err != nil {
-					return err
-				}
-			}
-		}
 		if err := tx.PutRaw(ctx, []byte(doc.ID), winnerDoc); err != nil {
 			return err
 		}
@@ -459,11 +566,8 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 				return err
 			}
 		}
-		for _, idx := range tx.Database.Indices() {
-			if err := idx.DocumentStored(ctx, tx, winnerDoc); err != nil {
-				return err
-			}
-		}
+		written.current = winnerDoc
+		written.reindex = true
 	}
 
 	return nil
@@ -471,7 +575,10 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 
 func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*model.Document, error) {
 	// Get current winner from the docs bucket.
-	oldDoc, err := tx.GetDocument(ctx, docID)
+	oldDoc, err := tx.currentDocument(ctx, docID)
+	if errors.Is(err, port.ErrAlreadyWritten) {
+		return nil, ErrConflict
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -541,6 +648,12 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 		tombstone.RevHistory = tombstone.RevHistory[:1000]
 	}
 
+	if _, ok := tx.written[docID]; ok {
+		return nil, ErrConflict
+	}
+	written := tx.markWritten(oldDoc, tombstone)
+	written.merged = true
+
 	// Update leaves: remove old rev, add tombstone.
 	tx.deleteLeaf(docID, rev)
 	_ = tx.putLeaf(tombstone)
@@ -575,11 +688,6 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 
 	// Update docs bucket and indices if the winner changed.
 	if winnerDoc != nil && winner != oldDoc.Rev {
-		for _, idx := range tx.Database.Indices() {
-			if err := idx.DocumentDeleted(ctx, tx, oldDoc); err != nil {
-				return nil, err
-			}
-		}
 		if err := tx.PutRaw(ctx, []byte(docID), winnerDoc); err != nil {
 			return nil, err
 		}
@@ -588,11 +696,8 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 				return nil, err
 			}
 		}
-		for _, idx := range tx.Database.Indices() {
-			if err := idx.DocumentStored(ctx, tx, winnerDoc); err != nil {
-				return nil, err
-			}
-		}
+		written.current = winnerDoc
+		written.reindex = true
 	}
 
 	tx.trackNotify(tombstone)

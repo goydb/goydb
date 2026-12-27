@@ -57,7 +57,7 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 	ddfn := vf.DesignDocFn()
 	indexName := ddfn.String()
 
-	idx, ok := d.indices[indexName]
+	idx, ok := d.Indices()[indexName]
 	if ok {
 		// index already exists, check if update is required
 		// check if already view index, update source,
@@ -121,7 +121,7 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 	}
 
 	// add new index
-	d.indices[indexName] = disu
+	d.setIndex(indexName, disu)
 
 	return nil
 }
@@ -146,7 +146,7 @@ func (d *Database) UpdateAllDocuments(ctx context.Context, tx port.EngineWriteTr
 }
 
 func (d *Database) SearchDocuments(ctx context.Context, ddfn *model.DesignDocFn, sq *port.SearchQuery) (*port.SearchResult, error) {
-	idx, ok := d.indices[ddfn.String()]
+	idx, ok := d.Indices()[ddfn.String()]
 	if !ok {
 		return nil, ErrNotFound
 	}

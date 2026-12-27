@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"strconv"
@@ -19,8 +20,17 @@ type Database struct {
 	databaseDir string
 	db          port.DatabaseEngine
 
+	// writeMu serializes write transactions. The engines collect the writes of
+	// a transaction and apply them after its function returned, so without the
+	// lock two transactions could validate against the same state and overwrite
+	// each other.
+	writeMu sync.Mutex
+
 	listener sync.Map
 
+	// indices is never modified in place but replaced (see setIndex), so that
+	// the map returned by Indices can be used without holding indicesMu.
+	indicesMu       sync.RWMutex
 	indices         map[string]port.DocumentIndex
 	viewEngines     map[string]port.ViewServerBuilder
 	filterEngines   map[string]port.FilterServerBuilder
@@ -31,11 +41,22 @@ type Database struct {
 }
 
 func (d *Database) ChangesIndex() port.DocumentIndex {
-	return d.indices[index.ChangesIndexName]
+	return d.Indices()[index.ChangesIndexName]
 }
 
+// Indices returns the current indices, the returned map must not be modified.
 func (d *Database) Indices() map[string]port.DocumentIndex {
+	d.indicesMu.RLock()
+	defer d.indicesMu.RUnlock()
 	return d.indices
+}
+
+func (d *Database) setIndex(name string, idx port.DocumentIndex) {
+	d.indicesMu.Lock()
+	defer d.indicesMu.Unlock()
+	indices := maps.Clone(d.indices)
+	indices[name] = idx
+	d.indices = indices
 }
 
 func (d *Database) Name() string {
@@ -99,8 +120,19 @@ func (d *Database) UpdateEngine(name string) port.UpdateServerBuilder {
 }
 
 func (s *Storage) CreateDatabase(ctx context.Context, name string, args ...map[string]string) (port.Database, error) {
+	// Separators would allow to escape the storage directory. Files with a dot
+	// are not recognized as databases when the storage is opened again.
+	if name == "" || strings.ContainsAny(name, "./\\\x00") {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidDatabaseName, name)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// Opening the files of an open database again would block forever.
+	if _, ok := s.dbs[name]; ok {
+		return nil, fmt.Errorf("%w: %q", ErrDatabaseExists, name)
+	}
 
 	var opts map[string]string
 	if len(args) > 0 {
@@ -139,8 +171,6 @@ func (s *Storage) CreateDatabase(ctx context.Context, name string, args ...map[s
 		updateEngines:   s.updateEngines,
 		logger:          s.logger.With("database", name),
 	}
-	s.dbs[name] = database
-
 	// create all required database Indices
 	database.logger.Debugf(ctx, "building indices")
 	err = database.rawTx(func(tx *Transaction) error {
@@ -165,14 +195,18 @@ func (s *Storage) CreateDatabase(ctx context.Context, name string, args ...map[s
 		return nil
 	})
 	if err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 
 	// Migrate attachment storage from per-document paths to content-addressed
 	// paths.  No-op for new databases or already-migrated ones.
 	if err := database.migrateAttachments(ctx); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
+
+	s.dbs[name] = database
 
 	return database, nil
 }

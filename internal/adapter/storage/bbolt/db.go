@@ -2,19 +2,28 @@ package bbolt
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"github.com/goydb/goydb/internal/adapter/index"
 	"github.com/goydb/goydb/pkg/model"
 	"github.com/goydb/goydb/pkg/port"
 	"go.etcd.io/bbolt"
+	berrors "go.etcd.io/bbolt/errors"
 )
 
 var _ port.DatabaseEngine = (*DB)(nil)
 
 type DB struct {
 	path string
-	db   *bbolt.DB
+	// db is replaced by Compact
+	db atomic.Pointer[bbolt.DB]
+	// commitMu is held while changing the database file: when applying the
+	// writes of a transaction and during the whole compaction. Otherwise
+	// writes that are committed while compacting would be lost.
+	commitMu sync.Mutex
 }
 
 func Open(path string) (*DB, error) {
@@ -22,14 +31,38 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{
-		path: path,
-		db:   db,
-	}, nil
+	d := &DB{path: path}
+	d.db.Store(db)
+	return d, nil
 }
 
 func (db *DB) Close() error {
-	return db.db.Close()
+	db.commitMu.Lock()
+	defer db.commitMu.Unlock()
+	return db.db.Load().Close()
+}
+
+// view runs fn in a read transaction. If the database was just closed by
+// Compact it waits for the replacement.
+func (db *DB) view(fn func(btx *bbolt.Tx) error) error {
+	for {
+		current := db.db.Load()
+		started := false
+		err := current.View(func(btx *bbolt.Tx) error {
+			started = true
+			return fn(btx)
+		})
+		if started || !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+			return err
+		}
+
+		db.commitMu.Lock()
+		replaced := db.db.Load() != current
+		db.commitMu.Unlock()
+		if !replaced {
+			return err // closed for good
+		}
+	}
 }
 
 // Delete closes the database and removes its backing file.
@@ -47,7 +80,7 @@ func (db *DB) Sync() error {
 }
 
 func (db *DB) ReadTransaction(fn func(tx port.EngineReadTransaction) error) error {
-	return db.db.View(func(btx *bbolt.Tx) error {
+	return db.view(func(btx *bbolt.Tx) error {
 		return fn(NewReadTransaction(btx))
 	})
 }
@@ -60,7 +93,7 @@ func (db *DB) ReadTransaction(fn func(tx port.EngineReadTransaction) error) erro
 // If no writes are made, the update transaction is omitted.
 func (db *DB) WriteTransaction(logger port.Logger, fn func(tx port.EngineWriteTransaction) error) error {
 	var wtx *WriteTransaction
-	err := db.db.View(func(btx *bbolt.Tx) error {
+	err := db.view(func(btx *bbolt.Tx) error {
 		wtx = NewWriteTransaction(btx, logger)
 		return fn(wtx)
 	})
@@ -70,7 +103,9 @@ func (db *DB) WriteTransaction(logger port.Logger, fn func(tx port.EngineWriteTr
 
 	// only attempt the update transaction if there is something to do
 	if len(wtx.opLog) > 0 {
-		return db.db.Update(func(btx *bbolt.Tx) error {
+		db.commitMu.Lock()
+		defer db.commitMu.Unlock()
+		return db.db.Load().Update(func(btx *bbolt.Tx) error {
 			return wtx.Commit(btx)
 		})
 	}
@@ -78,16 +113,27 @@ func (db *DB) WriteTransaction(logger port.Logger, fn func(tx port.EngineWriteTr
 	return nil
 }
 
+// Compact rewrites the database into a new file that replaces the current one.
+// Reads continue meanwhile, commits have to wait.
 func (db *DB) Compact() error {
-	srcPath := db.db.Path()
+	db.commitMu.Lock()
+	defer db.commitMu.Unlock()
+
+	src := db.db.Load()
+	srcPath := src.Path()
 	tmpPath := srcPath + ".compact.tmp"
 
-	// Phase 1: compact into temp file (src stays open, concurrent access is fine)
+	// Remove leftovers of an interrupted compaction.
+	if err := os.Remove(tmpPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	// Phase 1: compact into temp file
 	dst, err := bbolt.Open(tmpPath, 0666, nil)
 	if err != nil {
 		return err
 	}
-	if err := bbolt.Compact(dst, db.db, 0); err != nil {
+	if err := bbolt.Compact(dst, src, 0); err != nil {
 		_ = dst.Close()
 		_ = os.Remove(tmpPath)
 		return err
@@ -98,25 +144,30 @@ func (db *DB) Compact() error {
 	}
 
 	// Phase 2: swap (brief window where src is closed)
-	if err := db.db.Close(); err != nil {
+	if err := src.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, srcPath); err != nil {
-		db.db, _ = bbolt.Open(srcPath, 0666, nil) // best-effort reopen original
-		return err
+	renameErr := os.Rename(tmpPath, srcPath)
+	if renameErr != nil {
+		_ = os.Remove(tmpPath)
 	}
-	db.db, err = bbolt.Open(srcPath, 0666, nil)
-	return err
+	// Reopen in any case, if the rename failed it's still the original.
+	reopened, err := bbolt.Open(srcPath, 0666, nil)
+	if err != nil {
+		return errors.Join(renameErr, err)
+	}
+	db.db.Store(reopened)
+	return renameErr
 }
 
 func (db *DB) Stats() (stats model.DatabaseStats, err error) {
-	fi, err := os.Stat(db.db.Path())
+	fi, err := os.Stat(db.path)
 	if err != nil {
 		return stats, err
 	}
 	stats.FileSize = uint64(fi.Size())
-	err = db.db.View(func(tx *bbolt.Tx) error {
+	err = db.view(func(tx *bbolt.Tx) error {
 		return tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
 			s := b.Stats()
 			// only take the doc count from the docs bucket
@@ -138,7 +189,7 @@ func (db *DB) Stats() (stats model.DatabaseStats, err error) {
 
 	// Subtract _local/* docs — CouchDB never counts them in doc_count.
 	// Must be done in a separate View since tx.ForEach cannot open cursors.
-	err2 := db.db.View(func(tx *bbolt.Tx) error {
+	err2 := db.view(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(model.DocsBucket)
 		if b == nil {
 			return nil

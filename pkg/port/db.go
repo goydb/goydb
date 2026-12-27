@@ -20,6 +20,14 @@ type DatabaseTx interface {
 	GetLeaf(ctx context.Context, docID, rev string) (*model.Document, error)
 }
 
+// DatabaseReadTx is a handle to a consistent read-only snapshot of a Database.
+type DatabaseReadTx interface {
+	EngineReadTransaction
+	GetDocument(ctx context.Context, docID string) (*model.Document, error)
+	GetLeaves(ctx context.Context, docID string) ([]*model.Document, error)
+	GetLeaf(ctx context.Context, docID, rev string) (*model.Document, error)
+}
+
 // Database is the high-level interface for a single CouchDB-style database.
 // *storage.Database satisfies this interface.
 type Database interface {
@@ -74,7 +82,20 @@ type Database interface {
 	Indices() map[string]DocumentIndex
 	Iterator(ctx context.Context, ddfn *model.DesignDocFn, fn func(i Iterator) error) error
 	IndexIterator(ctx context.Context, tx EngineReadTransaction, idx DocumentIndex) (Iterator, error)
+	// Transaction runs fn in a write transaction. Write transactions of a
+	// database are serialized, so what fn reads is still current when its
+	// writes are applied. As a consequence fn must not start another write on
+	// the same database other than through tx: that would deadlock.
+	//
+	// Writes are not visible to reads of the same transaction. PutDocument and
+	// DeleteDocument can be used repeatedly for a document when passing the
+	// revision of the previous write. PutDocumentForReplication can't be
+	// combined with another write of the same document and fails with
+	// ErrAlreadyWritten.
 	Transaction(ctx context.Context, fn func(tx DatabaseTx) error) error
+	// ReadTransaction runs fn on a consistent snapshot without blocking or
+	// being blocked by writers.
+	ReadTransaction(ctx context.Context, fn func(tx DatabaseReadTx) error) error
 	SearchDocuments(ctx context.Context, ddfn *model.DesignDocFn, sq *SearchQuery) (*SearchResult, error)
 	ViewEngine(name string) ViewServerBuilder
 	FilterEngine(name string) FilterServerBuilder

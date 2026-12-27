@@ -234,11 +234,7 @@ func (c *Replication) incrementRetryCount(ctx context.Context, repDoc *model.Rep
 	}
 
 	// Read CURRENT value from document, not stale repDoc
-	consecutiveFails := 0
-	if fails, ok := doc.Data["_replication_consecutive_fails"].(float64); ok {
-		consecutiveFails = int(fails)
-	}
-	consecutiveFails++
+	consecutiveFails := model.ReplicationConsecutiveFails(doc) + 1
 
 	doc.Data["_replication_consecutive_fails"] = consecutiveFails
 	doc.Data["_replication_last_retry"] = time.Now().Format(time.RFC3339)

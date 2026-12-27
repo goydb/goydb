@@ -158,11 +158,16 @@ func (sl *SortList) UnmarshalJSON(data []byte) error {
 }
 
 func (sl SortList) Less(l, r *Document) bool {
-	var ltr = true
 	for _, sq := range sl {
-		ltr = ltr && sq.Less(l, r)
+		if sq.Less(l, r) {
+			return true
+		}
+		if sq.Less(r, l) {
+			return false
+		}
+		// equal, the next field decides
 	}
-	return ltr
+	return false
 }
 
 const (
@@ -395,7 +400,7 @@ func (sg SelectorGroup) Match(df DocumentField) (bool, error) {
 		}
 		return true, nil // no match
 	}
-	panic(fmt.Errorf("undefined operation: %q", sg.Operation))
+	return false, fmt.Errorf("unsupported operation: %q", sg.Operation)
 }
 
 type SelectorOp string
@@ -542,7 +547,7 @@ func (fs FieldSelector) Match(df DocumentField) (bool, error) {
 		}
 		// value has to be string
 		if svField.t != SelectorValueTypeString {
-			return false, fmt.Errorf("field has to be of type string")
+			return false, nil
 		}
 		// compile regex if not done already
 		if svValue.o == nil {
@@ -558,7 +563,7 @@ func (fs FieldSelector) Match(df DocumentField) (bool, error) {
 	case SelectorAll:
 		// ensure both values are arrays
 		if svField.ArrayLen() <= 0 {
-			return false, fmt.Errorf("field is no array")
+			return false, nil
 		}
 		if svValue.ArrayLen() <= 0 {
 			return false, fmt.Errorf("value is no array")

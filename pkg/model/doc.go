@@ -189,6 +189,23 @@ func WinnerRev(revs []string) string {
 	return slices.MaxFunc(revs, compareRevs)
 }
 
+// UniqueIDBatches splits docs into batches of indexes so that no batch
+// contains the same document ID twice. The relative order of documents with
+// the same ID is preserved.
+func UniqueIDBatches(docs []*Document) [][]int {
+	var batches [][]int
+	seen := make(map[string]int, len(docs))
+	for i, doc := range docs {
+		n := seen[doc.ID]
+		seen[doc.ID]++
+		if n == len(batches) {
+			batches = append(batches, nil)
+		}
+		batches[n] = append(batches[n], i)
+	}
+	return batches
+}
+
 type Revisions struct {
 	IDs   []string `json:"ids"`
 	Start int64    `json:"start"`

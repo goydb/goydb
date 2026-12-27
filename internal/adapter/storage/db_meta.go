@@ -46,6 +46,10 @@ func (d *Database) compactDocuments(ctx context.Context) error {
 		return err
 	}
 
+	// Rewrites documents based on what it read, so writers have to wait.
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
 	return d.rawTx(func(tx *Transaction) error {
 		// Trim docs bucket.
 		cursor := tx.Cursor(model.DocsBucket)

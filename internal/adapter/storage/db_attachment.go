@@ -233,7 +233,7 @@ func (d *Database) DeleteAttachment(ctx context.Context, docID, name, clientRev 
 
 func (d *Database) GetAttachment(ctx context.Context, docID, name string) (*model.Attachment, error) {
 	var attachment *model.Attachment
-	err := d.Transaction(ctx, func(tx port.DatabaseTx) error {
+	err := d.ReadTransaction(ctx, func(tx port.DatabaseReadTx) error {
 		doc, err := tx.GetDocument(ctx, docID)
 		if err != nil {
 			return err

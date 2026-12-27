@@ -226,22 +226,33 @@ func (l *LocalDB) BulkDocs(ctx context.Context, docs []*model.Document, newEdits
 		return err
 	}
 
-	return db.Transaction(ctx, func(tx port.DatabaseTx) error {
-		for _, doc := range docs {
-			if !newEdits {
-				err := tx.PutDocumentForReplication(ctx, doc)
-				if err != nil {
-					return err
-				}
-			} else {
-				_, err := tx.PutDocument(ctx, doc)
-				if err != nil {
+	if newEdits {
+		return db.Transaction(ctx, func(tx port.DatabaseTx) error {
+			for _, doc := range docs {
+				if _, err := tx.PutDocument(ctx, doc); err != nil {
 					return err
 				}
 			}
+			return nil
+		})
+	}
+
+	// A source may send several leaves of the same document, which can't be
+	// written in a single transaction.
+	for _, batch := range model.UniqueIDBatches(docs) {
+		err := db.Transaction(ctx, func(tx port.DatabaseTx) error {
+			for _, i := range batch {
+				if err := tx.PutDocumentForReplication(ctx, docs[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (l *LocalDB) CreateDB(ctx context.Context) error {

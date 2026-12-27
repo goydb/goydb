@@ -25,12 +25,20 @@ func (d *Database) rawTx(fn func(tx *Transaction) error) error {
 // writes, attachment updates, replication, etc.) get the same change-
 // listener/WaitForChange notification guarantee as the top-level
 // PutDocument/PutDocumentForReplication/DeleteDocument convenience methods.
+//
+// Transactions are serialized, see port.Database.
 func (d *Database) Transaction(ctx context.Context, fn func(tx port.DatabaseTx) error) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
 	var notifications []*model.Document
 	err := d.rawTx(func(tx *Transaction) error {
 		err := fn(tx)
+		if err != nil {
+			return err
+		}
 		notifications = tx.notifications
-		return err
+		return tx.updateIndices(ctx)
 	})
 	if err == nil {
 		for _, doc := range notifications {
@@ -38,6 +46,13 @@ func (d *Database) Transaction(ctx context.Context, fn func(tx port.DatabaseTx) 
 		}
 	}
 	return err
+}
+
+// ReadTransaction implements port.Database.ReadTransaction.
+func (d *Database) ReadTransaction(ctx context.Context, fn func(tx port.DatabaseReadTx) error) error {
+	return d.rawTx(func(tx *Transaction) error {
+		return fn(tx)
+	})
 }
 
 func (d *Database) PutDocument(ctx context.Context, doc *model.Document) (string, error) {
@@ -58,7 +73,7 @@ func (d *Database) PutDocumentForReplication(ctx context.Context, doc *model.Doc
 
 func (d *Database) GetDocument(ctx context.Context, docID string) (*model.Document, error) {
 	var doc *model.Document
-	err := d.Transaction(ctx, func(tx port.DatabaseTx) error {
+	err := d.ReadTransaction(ctx, func(tx port.DatabaseReadTx) error {
 		var err error
 		doc, err = tx.GetDocument(ctx, docID)
 		return err
@@ -85,7 +100,7 @@ func (d *Database) DeleteDocument(ctx context.Context, docID, rev string) (*mode
 
 func (d *Database) GetLeaves(ctx context.Context, docID string) ([]*model.Document, error) {
 	var leaves []*model.Document
-	err := d.Transaction(ctx, func(tx port.DatabaseTx) error {
+	err := d.ReadTransaction(ctx, func(tx port.DatabaseReadTx) error {
 		var err error
 		leaves, err = tx.GetLeaves(ctx, docID)
 		return err
@@ -95,7 +110,7 @@ func (d *Database) GetLeaves(ctx context.Context, docID string) ([]*model.Docume
 
 func (d *Database) GetLeaf(ctx context.Context, docID, rev string) (*model.Document, error) {
 	var leaf *model.Document
-	err := d.Transaction(ctx, func(tx port.DatabaseTx) error {
+	err := d.ReadTransaction(ctx, func(tx port.DatabaseReadTx) error {
 		var err error
 		leaf, err = tx.GetLeaf(ctx, docID, rev)
 		return err
