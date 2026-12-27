@@ -226,6 +226,46 @@ func (tx *Transaction) leafRevs(docID string) []string {
 	return revs
 }
 
+// leaves returns the committed leaf revisions of docID and whether they are
+// deleted.
+func (tx *Transaction) leaves(docID string) (map[string]bool, error) {
+	prefix := append([]byte(docID), 0)
+	cursor := tx.Cursor(model.DocLeavesBucket)
+	leaves := make(map[string]bool)
+	for k, v := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+		var leaf struct {
+			Deleted bool `bson:"deleted"`
+		}
+		if err := bson.Unmarshal(v, &leaf); err != nil {
+			return nil, err
+		}
+		leaves[string(k[len(prefix):])] = leaf.Deleted
+	}
+	return leaves, nil
+}
+
+// winnerAfterDelete returns the document that wins once oldDoc is replaced by
+// the given tombstone: a remaining conflicting revision or the tombstone.
+func (tx *Transaction) winnerAfterDelete(oldDoc, tombstone *model.Document) (*model.Document, error) {
+	leaves, err := tx.leaves(tombstone.ID)
+	if err != nil {
+		return nil, err
+	}
+	if oldDoc != nil {
+		delete(leaves, oldDoc.Rev)
+	}
+	if w, ok := tx.written[tombstone.ID]; ok && w.committed != nil {
+		delete(leaves, w.committed.Rev) // replaced earlier in this transaction
+	}
+	leaves[tombstone.Rev] = true
+
+	winner := model.WinningLeaf(leaves)
+	if winner == tombstone.Rev {
+		return tombstone, nil
+	}
+	return tx.getLeaf(tombstone.ID, winner)
+}
+
 // getLeaf deserialises a single leaf from the doc_leaves bucket.
 func (tx *Transaction) getLeaf(docID, rev string) (*model.Document, error) {
 	data, err := tx.Get(model.DocLeavesBucket, leafKey(docID, rev))
@@ -320,7 +360,16 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		doc.RevHistory = doc.RevHistory[:1000]
 	}
 
-	err = tx.PutRaw(ctx, []byte(doc.ID), doc)
+	// Deleting a document reveals the best conflicting revision, if any.
+	winner := doc
+	if doc.Deleted {
+		winner, err = tx.winnerAfterDelete(oldDoc, doc)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	err = tx.PutRaw(ctx, []byte(doc.ID), winner)
 	if err != nil {
 		return
 	}
@@ -332,13 +381,15 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 	_ = tx.putLeaf(doc) // non-critical; leaf is best-effort
 
 	if doc.IsDesignDoc() {
-		err = tx.Database.BuildDesignDocIndices(ctx, tx, doc, true)
+		err = tx.Database.BuildDesignDocIndices(ctx, tx, winner, true)
 		if err != nil {
 			return
 		}
 	}
 
-	tx.markWritten(oldDoc, doc).reindex = true
+	written := tx.markWritten(oldDoc, winner)
+	written.reindex = true
+	written.merged = winner != doc
 
 	return
 }
@@ -371,30 +422,27 @@ func (tx *Transaction) GetDocument(ctx context.Context, docID string) (*model.Do
 		}
 	}
 
-	// Populate _conflicts and augment RevHistory from conflict branches.
+	// Populate _conflicts and the revisions known from conflicting branches.
 	leafRevs := tx.leafRevs(doc.ID)
-	if slices.Contains(leafRevs, doc.Rev) && len(leafRevs) > 1 {
-		knownRevs := make(map[string]bool, len(doc.RevHistory))
-		for _, r := range doc.RevHistory {
-			knownRevs[r] = true
-		}
-
+	if slices.Contains(leafRevs, doc.Rev) {
 		var conflicts []string
 		for _, leafRev := range leafRevs {
 			if leafRev == doc.Rev {
 				continue
 			}
-			conflicts = append(conflicts, leafRev)
-			if leaf, err := tx.getLeaf(doc.ID, leafRev); err == nil {
-				for _, r := range leaf.RevHistory {
-					if !knownRevs[r] {
-						knownRevs[r] = true
-						doc.RevHistory = append(doc.RevHistory, r)
-					}
-				}
+			doc.ConflictRevs = append(doc.ConflictRevs, leafRev)
+			leaf, err := tx.getLeaf(doc.ID, leafRev)
+			if err != nil {
+				return nil, err
+			}
+			doc.ConflictRevs = append(doc.ConflictRevs, leaf.RevHistory...)
+			if !leaf.Deleted {
+				conflicts = append(conflicts, leafRev)
 			}
 		}
-		doc.Data["_conflicts"] = conflicts
+		if len(conflicts) > 0 {
+			doc.Data["_conflicts"] = conflicts
+		}
 	}
 
 	return &doc, nil
@@ -512,52 +560,60 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 	// manually, because the bbolt write transaction defers all writes to a
 	// separate commit phase — writes are NOT visible to reads within the
 	// same transaction.
-	committedRevs := tx.leafRevs(doc.ID)
-	leafSet := make(map[string]bool, len(committedRevs)+2)
-	for _, r := range committedRevs {
-		leafSet[r] = true
+	leafSet, err := tx.leaves(doc.ID)
+	if err != nil {
+		return err
 	}
 
 	// If the existing doc predates doc_leaves, retroactively add it as a leaf.
-	if oldDoc != nil && !leafSet[oldDoc.Rev] {
-		leafSet[oldDoc.Rev] = true
-		_ = tx.putLeaf(oldDoc)
+	if oldDoc != nil {
+		if _, ok := leafSet[oldDoc.Rev]; !ok {
+			leafSet[oldDoc.Rev] = oldDoc.Deleted
+			_ = tx.putLeaf(oldDoc)
+		}
 	}
 
 	// Add incoming doc as a new leaf.
-	leafSet[doc.Rev] = true
+	leafSet[doc.Rev] = doc.Deleted
 	_ = tx.putLeaf(doc)
 
 	// Remove any ancestor revisions that were previously leaves
 	// (they now have a child, so they're no longer leaves).
 	for _, ancestorRev := range doc.RevHistory[1:] {
-		if leafSet[ancestorRev] {
+		if _, ok := leafSet[ancestorRev]; ok {
 			delete(leafSet, ancestorRev)
 			tx.deleteLeaf(doc.ID, ancestorRev)
 		}
 	}
 
 	// Recompute the winning revision across all known leaves (in-memory).
-	allRevs := make([]string, 0, len(leafSet))
-	for r := range leafSet {
-		allRevs = append(allRevs, r)
-	}
-	winner := model.WinnerRev(allRevs)
+	winner := model.WinningLeaf(leafSet)
 
 	// Determine the full Document for the winner.
 	var winnerDoc *model.Document
-	if winner == doc.Rev {
+	switch {
+	case winner == doc.Rev:
 		winnerDoc = doc
-	} else {
-		winnerDoc, _ = tx.getLeaf(doc.ID, winner)
+	case oldDoc != nil && winner == oldDoc.Rev:
+		winnerDoc = oldDoc
+	default:
+		winnerDoc, err = tx.getLeaf(doc.ID, winner)
+		if err != nil {
+			return err
+		}
 	}
 
-	// Update docs bucket and indices only when the winner changes.
+	// Even if the winner stays the same the document has to show up in the
+	// changes feed again, otherwise the new leaf would never be replicated.
+	written.current = winnerDoc
+	written.reindex = true
+
+	// Update the docs bucket only when the winner changes.
 	currentWinnerRev := ""
 	if oldDoc != nil {
 		currentWinnerRev = oldDoc.Rev
 	}
-	if winnerDoc != nil && winner != currentWinnerRev {
+	if winner != currentWinnerRev {
 		if err := tx.PutRaw(ctx, []byte(doc.ID), winnerDoc); err != nil {
 			return err
 		}
@@ -566,8 +622,6 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 				return err
 			}
 		}
-		written.current = winnerDoc
-		written.reindex = true
 	}
 
 	return nil
@@ -660,20 +714,15 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 
 	// Recompute the winner across all remaining leaves.
 	// Re-read committed leaves and apply our pending mutations in memory.
-	committedRevs := tx.leafRevs(docID)
-	leafSet := make(map[string]bool, len(committedRevs)+2)
-	for _, r := range committedRevs {
-		leafSet[r] = true
+	leafSet, err := tx.leaves(docID)
+	if err != nil {
+		return nil, err
 	}
 	// bbolt deferred writes: manually apply our pending changes.
 	delete(leafSet, rev)
 	leafSet[newRev] = true
 
-	allRevs := make([]string, 0, len(leafSet))
-	for r := range leafSet {
-		allRevs = append(allRevs, r)
-	}
-	winner := model.WinnerRev(allRevs)
+	winner := model.WinningLeaf(leafSet)
 
 	// Determine the full Document for the winner.
 	var winnerDoc *model.Document
@@ -683,11 +732,16 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 	case oldDoc.Rev:
 		winnerDoc = oldDoc
 	default:
-		winnerDoc, _ = tx.getLeaf(docID, winner)
+		winnerDoc, err = tx.getLeaf(docID, winner)
+		if err != nil {
+			return nil, err
+		}
 	}
+	written.current = winnerDoc
+	written.reindex = true
 
-	// Update docs bucket and indices if the winner changed.
-	if winnerDoc != nil && winner != oldDoc.Rev {
+	// Update the docs bucket if the winner changed.
+	if winner != oldDoc.Rev {
 		if err := tx.PutRaw(ctx, []byte(docID), winnerDoc); err != nil {
 			return nil, err
 		}
@@ -696,8 +750,6 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 				return nil, err
 			}
 		}
-		written.current = winnerDoc
-		written.reindex = true
 	}
 
 	tx.trackNotify(tombstone)

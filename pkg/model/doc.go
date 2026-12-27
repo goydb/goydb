@@ -30,6 +30,10 @@ type Document struct {
 	// Not exposed in JSON; serialised to BSON storage only.
 	RevHistory []string `bson:"rev_history,omitempty" json:"-"`
 
+	// Revisions of the conflicting branches, in no particular order. They are
+	// known revisions but not ancestors. Computed on read, never stored.
+	ConflictRevs []string `bson:"-" json:"-"`
+
 	// View results (goydb-specific, not unmarshaled from JSON)
 	Key   interface{} `json:"-"`
 	Value interface{} `json:"-"`
@@ -162,13 +166,13 @@ func (doc Document) Revision() (string, bool) {
 	return rev, ok
 }
 
-// HasRevision reports whether rev is the current revision or any ancestor
-// recorded in RevHistory.
+// HasRevision reports whether rev is the current revision, any ancestor
+// recorded in RevHistory or part of a conflicting branch.
 func (doc Document) HasRevision(rev string) bool {
 	if doc.Rev == rev {
 		return true
 	}
-	return slices.Contains(doc.RevHistory, rev)
+	return slices.Contains(doc.RevHistory, rev) || slices.Contains(doc.ConflictRevs, rev)
 }
 
 // compareRevs returns negative/0/positive per CouchDB's rev ordering rule:
@@ -187,6 +191,24 @@ func compareRevs(a, b string) int {
 // WinnerRev returns the winning revision among the supplied rev strings.
 func WinnerRev(revs []string) string {
 	return slices.MaxFunc(revs, compareRevs)
+}
+
+// WinningLeaf returns the winning revision among the leaves of a document. The
+// map contains whether the leaf is deleted. As in CouchDB a leaf that isn't
+// deleted always wins against a deleted one.
+func WinningLeaf(leaves map[string]bool) string {
+	var live, deleted []string
+	for rev, isDeleted := range leaves {
+		if isDeleted {
+			deleted = append(deleted, rev)
+		} else {
+			live = append(live, rev)
+		}
+	}
+	if len(live) > 0 {
+		return WinnerRev(live)
+	}
+	return WinnerRev(deleted)
 }
 
 // UniqueIDBatches splits docs into batches of indexes so that no batch
@@ -213,11 +235,20 @@ type Revisions struct {
 
 func (doc Document) Revisions() Revisions {
 	if len(doc.RevHistory) > 0 {
-		hashes := make([]string, len(doc.RevHistory))
+		hashes := make([]string, 0, len(doc.RevHistory))
+		var start int64
 		for i, r := range doc.RevHistory {
-			hashes[i] = strings.SplitN(r, "-", 2)[1]
+			gen, hash, _ := strings.Cut(r, "-")
+			n, _ := strconv.ParseInt(gen, 10, 64)
+			if i == 0 {
+				start = n
+			} else if n != start-int64(i) {
+				// Earlier versions appended the revisions of conflicting
+				// branches to the history, these are no ancestors.
+				break
+			}
+			hashes = append(hashes, hash)
 		}
-		start, _ := strconv.ParseInt(strings.SplitN(doc.RevHistory[0], "-", 2)[0], 10, 64)
 		return Revisions{IDs: hashes, Start: start}
 	}
 	// Fallback for documents stored before revision history was introduced.

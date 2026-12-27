@@ -126,3 +126,14 @@ func TestMarshalJSON_UnmarshalJSON_RoundTrip(t *testing.T) {
 	assert.Equal(t, doc.Data["value"], roundTripped.Data["value"])
 	assert.Equal(t, doc.Attachments["file.txt"].Digest, roundTripped.Attachments["file.txt"].Digest)
 }
+
+func TestWinningLeaf_LiveBeatsDeleted(t *testing.T) {
+	assert.Equal(t, "1-a", WinningLeaf(map[string]bool{"1-a": false, "5-z": true}))
+	assert.Equal(t, "5-z", WinningLeaf(map[string]bool{"1-a": true, "5-z": true}))
+}
+
+// Histories stored by earlier versions may contain conflicting revisions.
+func TestRevisions_StopsAtForeignRevision(t *testing.T) {
+	doc := Document{Rev: "3-c", RevHistory: []string{"3-c", "2-b", "1-a", "2-x"}}
+	assert.Equal(t, Revisions{Start: 3, IDs: []string{"c", "b", "a"}}, doc.Revisions())
+}
