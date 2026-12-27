@@ -403,3 +403,66 @@ func TestFind_SkipAndBookmark(t *testing.T) {
 	ns, _ = find(`{"selector":{"n":{"$gte":10}},"limit":3,"bookmark":"` + bookmark + `"}`)
 	assert.Equal(t, []int{13, 14, 15}, ns, "bookmark resumes after the last document")
 }
+
+func TestAccess_DesignDocsRequireDatabaseAdmin(t *testing.T) {
+	s, url := setupUsers(t)
+	db, err := s.CreateDatabase(t.Context(), "ddocs")
+	require.NoError(t, err)
+	require.NoError(t, db.PutSecurity(t.Context(), &model.Security{
+		Admins:  model.Admins{Names: []string{"bob"}},
+		Members: model.Members{Names: []string{"alice"}},
+	}))
+	base := url + "/ddocs"
+	const index = `{"index":{"fields":["a"]},"ddoc":"idx","name":"idx"}`
+
+	code, _, body := rawAs(t, "bob", "pw", "PUT", base+"/_design/d", `{"language":"javascript"}`)
+	require.Equal(t, http.StatusCreated, code, body)
+	var put struct {
+		Rev string `json:"rev"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &put))
+
+	for _, tt := range []struct{ method, path, body string }{
+		{"PUT", "/_design/x", `{}`},
+		{"PUT", "/_design/x?new_edits=false", `{"_rev":"1-a"}`},
+		{"POST", "", `{"_id":"_design/x"}`},
+		{"DELETE", "/_design/d?rev=" + put.Rev, ""},
+		{"PUT", "/_design/d/file?rev=" + put.Rev, "x"},
+		{"PUT", "/_design/x/file", "x"},
+		{"DELETE", "/_design/d/file?rev=" + put.Rev, ""},
+		{"POST", "/_index", index},
+		{"DELETE", "/_index/idx/json/idx", ""},
+	} {
+		code, _, _ := rawAs(t, "alice", "pw", tt.method, base+tt.path, tt.body)
+		assert.Equal(t, http.StatusUnauthorized, code, "%s %s", tt.method, tt.path)
+	}
+
+	for _, newEdits := range []string{"true", "false"} {
+		code, _, body = rawAs(t, "alice", "pw", "POST", base+"/_bulk_docs",
+			`{"new_edits":`+newEdits+`,"docs":[{"_id":"_design/x","_rev":"1-a"},{"_id":"ok`+newEdits+`","_rev":"1-a"}]}`)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, 1, strings.Count(body, "unauthorized"), body)
+	}
+
+	// Copying to a design document
+	code, _, body = rawAs(t, "alice", "pw", "PUT", base+"/src", `{}`)
+	require.Equal(t, http.StatusCreated, code, body)
+	req, err := http.NewRequest("COPY", base+"/src", nil)
+	require.NoError(t, err)
+	req.SetBasicAuth("alice", "pw")
+	req.Header.Set("Destination", "_design/x")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	docs, _, err := db.AllDesignDocs(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, docs, 1, "only the design document of the admin exists")
+
+	// Reading is still allowed, and the database admin can create an index.
+	code, _, _ = rawAs(t, "alice", "pw", "GET", base+"/_design/d", "")
+	assert.Equal(t, http.StatusOK, code)
+	code, _, body = rawAs(t, "bob", "pw", "POST", base+"/_index", index)
+	assert.Equal(t, http.StatusCreated, code, body)
+}
