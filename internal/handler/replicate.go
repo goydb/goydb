@@ -72,10 +72,11 @@ func (s *Replicate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"replication_id_version": 4,
 		"history": []map[string]interface{}{
 			{
-				"docs_read":    result.DocsRead,
-				"docs_written": result.DocsWritten,
-				"start_time":   result.StartTime.Format("Mon, 02 Jan 2006 15:04:05 GMT"),
-				"end_time":     result.EndTime.Format("Mon, 02 Jan 2006 15:04:05 GMT"),
+				"docs_read":          result.DocsRead,
+				"docs_written":       result.DocsWritten,
+				"doc_write_failures": result.DocWriteFailures,
+				"start_time":         result.StartTime.Format("Mon, 02 Jan 2006 15:04:05 GMT"),
+				"end_time":           result.EndTime.Format("Mon, 02 Jan 2006 15:04:05 GMT"),
 			},
 		},
 	})
