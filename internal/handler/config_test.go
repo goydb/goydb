@@ -234,7 +234,7 @@ func TestConfigPersistence(t *testing.T) {
 		err = Router{Storage: s, SessionStore: store, Admins: admins, Replication: &service.Replication{Storage: s, Logger: logger.NewNoLog()}, Logger: logger.NewNoLog()}.Build(r)
 		require.NoError(t, err)
 		ts := httptest.NewServer(r)
-		cl, err := client.New(ts.URL)
+		cl, err := client.New(strings.Replace(ts.URL, "http://", "http://admin:secret@", 1))
 		require.NoError(t, err)
 		return cl, func() { ts.Close(); _ = s.Close() }
 	}

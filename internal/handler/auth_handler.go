@@ -106,9 +106,14 @@ func (h *DefaultAuthHandler) Authenticate(r *http.Request) (*model.Session, bool
 	if !ok {
 		return nil, false
 	}
-	user := Authenticator{Base: h.Base}.Authenticate(r.Context(), username, password)
-	if user == nil {
+	sb, user := Authenticator{Base: h.Base}.AuthenticateWithUser(r.Context(), username, password)
+	if sb == nil {
 		return nil, false
 	}
-	return user.Session(), true
+	// Basic auth can't carry a TOTP token. Users with a second factor have to
+	// log in using POST /_session, otherwise the password alone would do.
+	if user != nil && checkTOTP(user, "") != nil {
+		return nil, false
+	}
+	return sb.Session(), true
 }

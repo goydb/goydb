@@ -293,6 +293,7 @@ func (r *MultipartResponse) WriteDocument(ctx context.Context, doc *model.Docume
 		}
 
 		_, err = io.Copy(aw, r)
+		_ = r.Close()
 		if err != nil {
 			return err
 		}

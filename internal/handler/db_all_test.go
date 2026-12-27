@@ -61,11 +61,11 @@ func createRegularUser(t *testing.T, c *client.Client, username, password string
 // setupMultiAuthTest is like setupClientTest, but returns the server's base
 // URL instead of a pre-authenticated client, so a test can create several
 // pkg/client.Client instances against it with different (or no) credentials.
-func setupMultiAuthTest(t *testing.T) (*storage.Storage, string, func()) {
+func setupMultiAuthTest(t *testing.T, opts ...storage.StorageOption) (*storage.Storage, string, func()) {
 	t.Helper()
 
 	log := logger.NewNoLog()
-	s, err := storage.Open(t.TempDir(), storage.WithLogger(log))
+	s, err := storage.Open(t.TempDir(), append([]storage.StorageOption{storage.WithLogger(log)}, opts...)...)
 	require.NoError(t, err)
 
 	r := mux.NewRouter()

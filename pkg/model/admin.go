@@ -1,6 +1,7 @@
 package model
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"strings"
 )
@@ -27,7 +28,7 @@ type AdminUsers []AdminUser
 
 func (a AdminUsers) Authenticate(username, password string) *AdminUser {
 	for _, user := range a {
-		if user.Username == username && user.Password == password {
+		if user.Username == username && subtle.ConstantTimeCompare([]byte(user.Password), []byte(password)) == 1 {
 			return &user
 		}
 	}

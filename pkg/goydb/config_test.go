@@ -1,6 +1,7 @@
 package goydb
 
 import (
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -106,4 +107,21 @@ func TestBuildDatabase_RouteHookWorksWithCORSEnabled(t *testing.T) {
 	defer resp.Body.Close() //nolint:errcheck
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+func TestCookieSecret_NeverUsesPublicDefault(t *testing.T) {
+	for _, configured := range []string{"", formerDefaultCookieSecret} {
+		a, generated, err := (&Config{CookieSecret: configured}).cookieSecret()
+		require.NoError(t, err)
+		assert.True(t, generated)
+		assert.Len(t, a, 32)
+		assert.NotEqual(t, formerDefaultCookieSecret, hex.EncodeToString(a))
+		b, _, err := (&Config{CookieSecret: configured}).cookieSecret()
+		require.NoError(t, err)
+		assert.NotEqual(t, a, b)
+	}
+	secret, generated, err := (&Config{CookieSecret: "0102"}).cookieSecret()
+	require.NoError(t, err)
+	assert.False(t, generated)
+	assert.Equal(t, []byte{1, 2}, secret)
 }

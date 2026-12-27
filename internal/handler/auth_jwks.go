@@ -166,6 +166,9 @@ func parseECKey(k JWK) (*ecdsa.PublicKey, error) {
 	// the curve's field size in case a shorter-than-expected encoding dropped
 	// leading zero bytes.
 	size := (curve.Params().BitSize + 7) / 8
+	if len(xb) > size || len(yb) > size {
+		return nil, fmt.Errorf("EC coordinates too long for curve %s", k.Crv)
+	}
 	point := make([]byte, 1+2*size)
 	point[0] = 4
 	copy(point[1+size-len(xb):1+size], xb)

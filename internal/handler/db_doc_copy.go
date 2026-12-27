@@ -27,7 +27,8 @@ func (s *DBDocCopy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, ok := (Authenticator{Base: s.Base}.DB(w, r, db)); !ok {
+	session, ok := Authenticator{Base: s.Base}.DB(w, r, db)
+	if !ok {
 		return
 	}
 
@@ -85,6 +86,17 @@ func (s *DBDocCopy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ID:   dest,
 		Rev:  destRev,
 		Data: newData,
+	}
+
+	if !isLocalDoc(dest) {
+		oldDoc, err := liveDocument(r.Context(), db, dest)
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if writeValidationError(w, ValidateDocUpdate(r.Context(), db, s.Logger, newDoc, oldDoc, session)) {
+			return
+		}
 	}
 
 	rev, err := db.PutDocument(r.Context(), newDoc)

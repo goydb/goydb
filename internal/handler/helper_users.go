@@ -6,7 +6,7 @@ import "github.com/goydb/goydb/pkg/model"
 // to the CouchDB-compatible PBKDF2 derived key fields. It is a no-op for
 // non-_users databases, documents without a password field, or deleted docs.
 func hashUserPassword(dbName string, doc *model.Document) error {
-	if dbName != "_users" {
+	if dbName != usersDBName {
 		return nil
 	}
 	if doc.Deleted {

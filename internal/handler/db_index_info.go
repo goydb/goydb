@@ -31,12 +31,17 @@ func (s *DBIndexInfo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if doc == nil || doc.Deleted {
+		WriteError(w, http.StatusNotFound, "missing")
+		return
+	}
+
 	response := &ViewInfoResponse{
 		Name: docID,
 	}
 	response.ViewIndex.Language = doc.Language()
 
-	err = db.Transaction(r.Context(), func(tx port.DatabaseTx) error {
+	err = db.ReadTransaction(r.Context(), func(tx port.DatabaseReadTx) error {
 		for _, fn := range doc.Functions() {
 			idx, ok := db.Indices()[fn.DesignDocFn().String()]
 			if ok {

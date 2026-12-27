@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/goydb/goydb/internal/adapter/storage"
 	"github.com/goydb/goydb/pkg/model"
 	"github.com/goydb/goydb/pkg/port"
 )
@@ -45,6 +46,13 @@ func (s *DBDocsBulk) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		WriteError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+
+	for _, doc := range req.Docs {
+		if doc == nil {
+			WriteError(w, http.StatusBadRequest, "Document must be a JSON object")
+			return
+		}
 	}
 
 	// Check each document's size against max_document_size.
@@ -130,47 +138,65 @@ func (s *DBDocsBulk) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	err = db.Transaction(r.Context(), func(tx port.DatabaseTx) error {
-		for i, doc := range req.Docs {
-			if vduSkip[i] {
-				continue
-			}
-			var rev string
-			var err error
-
-			if !newEdits {
-				err = tx.PutDocumentForReplication(r.Context(), doc)
-				rev = doc.Rev
-			} else if doc.Deleted {
-				doc, err2 := tx.DeleteDocument(r.Context(), doc.ID, doc.Rev)
-				rev, err = doc.Rev, err2
-			} else {
-				rev, err = tx.PutDocument(r.Context(), doc)
-			}
-
-			resp[i].ID = doc.ID
-			if err != nil {
-				resp[i].Ok = false
-				switch {
-				case errors.Is(err, port.ErrConflict):
-					resp[i].Error, resp[i].Reason = "conflict", "Document update conflict."
-				case errors.Is(err, port.ErrNotFound):
-					resp[i].Error, resp[i].Reason = "not_found", "missing"
-				default:
-					resp[i].Error, resp[i].Reason = "internal_server_error", err.Error()
-				}
-				s.Logger.Warnf(r.Context(), "failed to put document in bulk", "docID", doc.ID, "error", err)
-			} else {
-				resp[i].Ok = true
-				resp[i].Rev = rev
-			}
+	putDoc := func(tx port.DatabaseTx, doc *model.Document) (string, error) {
+		if !newEdits {
+			err := tx.PutDocumentForReplication(r.Context(), doc)
+			return doc.Rev, err
 		}
-		return nil
-	})
-	if err != nil {
-		s.Logger.Errorf(r.Context(), "bulk docs transaction failed", "error", err)
-		WriteError(w, http.StatusInternalServerError, err.Error())
-		return
+		if doc.Deleted {
+			tombstone, err := tx.DeleteDocument(r.Context(), doc.ID, doc.Rev)
+			if err != nil {
+				return "", err
+			}
+			return tombstone.Rev, nil
+		}
+		return tx.PutDocument(r.Context(), doc)
+	}
+
+	// All documents are written in one transaction, except when replicating
+	// several leaves of the same document: a transaction can write a document
+	// only once.
+	batches := [][]int{make([]int, len(req.Docs))}
+	for i := range req.Docs {
+		batches[0][i] = i
+	}
+	if !newEdits {
+		batches = model.UniqueIDBatches(req.Docs)
+	}
+
+	for _, batch := range batches {
+		err = db.Transaction(r.Context(), func(tx port.DatabaseTx) error {
+			for _, i := range batch {
+				if vduSkip[i] {
+					continue
+				}
+				doc := req.Docs[i]
+				rev, err := putDoc(tx, doc)
+
+				resp[i].ID = doc.ID
+				if err != nil {
+					resp[i].Ok = false
+					switch {
+					case errors.Is(err, port.ErrConflict):
+						resp[i].Error, resp[i].Reason = "conflict", "Document update conflict."
+					case errors.Is(err, storage.ErrNotFound), errors.Is(err, port.ErrNotFound):
+						resp[i].Error, resp[i].Reason = "not_found", "missing"
+					default:
+						resp[i].Error, resp[i].Reason = "internal_server_error", err.Error()
+					}
+					s.Logger.Warnf(r.Context(), "failed to put document in bulk", "docID", doc.ID, "error", err)
+				} else {
+					resp[i].Ok = true
+					resp[i].Rev = rev
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			s.Logger.Errorf(r.Context(), "bulk docs transaction failed", "error", err)
+			WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 
 	// db.Transaction above already notifies change listeners for every

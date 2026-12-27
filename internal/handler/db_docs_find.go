@@ -44,7 +44,7 @@ func (s *DBDocsFind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// bookmark is simply the last document in the list
-	var bookmark string
+	bookmark := find.Bookmark
 	if len(docs) > 0 {
 		bookmark = docs[len(docs)-1].ID
 	}

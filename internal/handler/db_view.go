@@ -210,7 +210,11 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if n == 0 {
 				break
 			}
-			time.Sleep(time.Second)
+			select {
+			case <-r.Context().Done():
+				return // client is gone
+			case <-time.After(time.Second):
+			}
 		}
 	/*case "lazy":
 	err = db.AddTasks(r.Context(), []*model.Task{
@@ -236,7 +240,7 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if boolOption("reduce", true, options) {
 		var docs map[interface{}]interface{}
-		err = db.Transaction(r.Context(), func(tx port.DatabaseTx) error {
+		err = db.ReadTransaction(r.Context(), func(tx port.DatabaseReadTx) error {
 			designDoc, err := tx.GetDocument(r.Context(), docID)
 			if err != nil {
 				return err
@@ -305,11 +309,11 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// Sort: ascending or descending.
 		if q.ViewDescending {
-			sort.Slice(rows, func(i, j int) bool {
+			sort.SliceStable(rows, func(i, j int) bool {
 				return model.ViewKeyCmp(rows[i].Key, rows[j].Key) > 0
 			})
 		} else {
-			sort.Slice(rows, func(i, j int) bool {
+			sort.SliceStable(rows, func(i, j int) bool {
 				return model.ViewKeyCmp(rows[i].Key, rows[j].Key) < 0
 			})
 		}
@@ -323,7 +327,7 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		if len(q.ViewKeys) > 0 {
 			// Multi-key lookup: iterate for each key independently.
-			err = db.Transaction(r.Context(), func(tx port.DatabaseTx) error {
+			err = db.ReadTransaction(r.Context(), func(tx port.DatabaseReadTx) error {
 				for _, k := range q.ViewKeys {
 					sk, ek := cborKeyRange(k)
 					if sk == nil {
@@ -344,7 +348,7 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return nil
 			})
 		} else {
-			err = db.Transaction(r.Context(), func(tx port.DatabaseTx) error {
+			err = db.ReadTransaction(r.Context(), func(tx port.DatabaseReadTx) error {
 				iter, iterErr := db.IndexIterator(r.Context(), tx, idx)
 				if iterErr != nil {
 					return iterErr
@@ -407,11 +411,11 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// Sort result rows.
 		if q.ViewDescending && len(q.ViewKeys) == 0 {
-			sort.Slice(docList, func(i, j int) bool {
+			sort.SliceStable(docList, func(i, j int) bool {
 				return model.ViewKeyCmp(docList[i].Key, docList[j].Key) > 0
 			})
 		} else {
-			sort.Slice(docList, func(i, j int) bool {
+			sort.SliceStable(docList, func(i, j int) bool {
 				return model.ViewKeyCmp(docList[i].Key, docList[j].Key) < 0
 			})
 		}
@@ -466,7 +470,7 @@ func buildViewResponse(rows []Rows, total int, q port.AllDocsQuery, db port.Data
 		// db.Sequence() reads the docs bucket sequence (always 0); instead we
 		// read directly from the _changes bucket inside a read transaction.
 		var updateSeq int64
-		_ = db.Transaction(r.Context(), func(tx port.DatabaseTx) error {
+		_ = db.ReadTransaction(r.Context(), func(tx port.DatabaseReadTx) error {
 			updateSeq = int64(tx.Sequence([]byte("_changes")))
 			return nil
 		})
