@@ -265,7 +265,7 @@ curl -X PUT http://admin:secret@localhost:7070/_config/log/file \
 
 Runtime admin accounts stored in the config store. These are in addition to the admins configured via `GOYDB_ADMINS` / `-admins` at startup.
 
-Admin accounts added through the config API are persisted in `_config.json`:
+Admin accounts added through the config API are persisted in `_config.json`. The password is hashed like in CouchDB (`-pbkdf2-<key>,<salt>,<iterations>`); an already hashed value is stored as it is. Plaintext passwords in the file are hashed on startup. Changes take effect immediately, and removing an admin also ends their sessions.
 
 ```bash
 # Add an admin

@@ -91,6 +91,11 @@ func (h *CookieAuthHandler) Authenticate(r *http.Request) (*model.Session, bool)
 	if !s.Authenticated() {
 		return nil, false
 	}
+	// The roles are part of the cookie, so make sure that admins that have been
+	// removed in the meantime lose their access.
+	if s.IsServerAdmin() && !h.Base.isServerAdminName(s.Name) {
+		return nil, false
+	}
 	return &s, true
 }
 
