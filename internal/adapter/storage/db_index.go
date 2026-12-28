@@ -100,14 +100,15 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 		return fmt.Errorf("invalid view function type %q for function %q", vf.Type, ddfn.String())
 	}
 
-	// create new index
-	err = disu.Ensure(ctx, tx)
+	// Compile the source first. A search index that has been created but isn't
+	// registered below would keep its files locked.
+	err = disu.UpdateSource(ctx, doc, vf)
 	if err != nil {
 		return err
 	}
 
-	// compile the source
-	err = disu.UpdateSource(ctx, doc, vf)
+	// create new index
+	err = disu.Ensure(ctx, tx)
 	if err != nil {
 		return err
 	}
