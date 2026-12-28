@@ -46,6 +46,10 @@ type Database interface {
 	GetLeaves(ctx context.Context, docID string) ([]*model.Document, error)
 	GetLeaf(ctx context.Context, docID, rev string) (*model.Document, error)
 
+	// Purge permanently removes leaf revisions (docID -> revs) without leaving
+	// a tombstone and returns the ones that were removed for each document.
+	Purge(ctx context.Context, revs map[string][]string) (map[string][]string, error)
+
 	PutAttachment(ctx context.Context, docID string, att *model.Attachment) (string, error)
 	GetAttachment(ctx context.Context, docID, name string) (*model.Attachment, error)
 	DeleteAttachment(ctx context.Context, docID, name, rev string) (string, error)

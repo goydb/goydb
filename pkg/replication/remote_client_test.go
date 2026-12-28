@@ -366,3 +366,36 @@ func TestRemoteClient_OverUnixSocket_GetDBInfo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "7", info.UpdateSeq)
 }
+
+func TestRemoteClientBulkDocs_ReportsRejectedDocuments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`[{"ok":true,"id":"a","rev":"1-a"},{"id":"b","rev":"1-b","error":"forbidden","reason":"no"}]`))
+	}))
+	defer srv.Close()
+	c, err := NewRemoteClient(srv.URL, nil)
+	require.NoError(t, err)
+
+	err = c.BulkDocs(t.Context(), []*model.Document{{ID: "a", Rev: "1-a"}, {ID: "b", Rev: "1-b"}}, false)
+	var bulkErr *port.BulkDocsError
+	require.ErrorAs(t, err, &bulkErr)
+	assert.Equal(t, []port.BulkDocsFailure{{ID: "b", Rev: "1-b", Code: "forbidden", Reason: "no"}}, bulkErr.Failures)
+	assert.True(t, bulkErr.Denied())
+}
+
+func TestRemoteClientBulkGet_FailsOnServerError(t *testing.T) {
+	code := "not_found"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[{"id":"a","docs":[{"error":{"error":"` + code + `","reason":"r"}}]}]}`))
+	}))
+	defer srv.Close()
+	c, err := NewRemoteClient(srv.URL, nil)
+	require.NoError(t, err)
+
+	docs, err := c.BulkGet(t.Context(), []port.BulkGetRequest{{ID: "a"}})
+	require.NoError(t, err)
+	assert.Empty(t, docs)
+	code = "internal_server_error"
+	_, err = c.BulkGet(t.Context(), []port.BulkGetRequest{{ID: "a"}})
+	assert.Error(t, err)
+}
