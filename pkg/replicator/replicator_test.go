@@ -678,3 +678,34 @@ func TestReplicatorCheckpointFormat(t *testing.T) {
 	assert.NotNil(t, tDoc)
 	assert.Equal(t, sDoc.Data["source_last_seq"], tDoc.Data["source_last_seq"])
 }
+
+// rejectingPeer writes nothing and reports the error for every document.
+type rejectingPeer struct {
+	*MockPeer
+	code string
+}
+
+func (p *rejectingPeer) BulkDocs(_ context.Context, docs []*model.Document, _ bool) error {
+	err := &port.BulkDocsError{}
+	for _, doc := range docs {
+		err.Failures = append(err.Failures, port.BulkDocsFailure{ID: doc.ID, Rev: doc.Rev, Code: p.code})
+	}
+	return err
+}
+
+func TestReplicator_RejectedDocuments(t *testing.T) {
+	run := func(code string) (*model.ReplicationResult, error) {
+		source := NewMockPeer(true)
+		source.AddDoc("doc1", "1-a", false, nil)
+		target := &rejectingPeer{MockPeer: NewMockPeer(true), code: code}
+		return NewReplicator(source, target, &model.ReplicationDoc{Source: "a", Target: "b"}, logger.NewNoLog()).Run(t.Context())
+	}
+
+	result, err := run("forbidden")
+	require.NoError(t, err, "a rejected document must not block the replication")
+	assert.Equal(t, 1, result.DocWriteFailures)
+	assert.Zero(t, result.DocsWritten)
+
+	_, err = run("internal_server_error")
+	assert.Error(t, err, "has to be tried again")
+}

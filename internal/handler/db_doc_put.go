@@ -1,20 +1,21 @@
 package handler
 
 import (
-	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/goydb/goydb/internal/adapter/storage"
 	"github.com/goydb/goydb/pkg/model"
-	"github.com/goydb/goydb/pkg/port"
-	"github.com/mitchellh/mapstructure"
 )
 
 type DBDocPut struct {
@@ -35,12 +36,19 @@ func (s *DBDocPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mediaType, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	body := io.Reader(r.Body)
+	var parts *multipart.Reader
 	if mediaType == "multipart/related" {
-		s.handleMultipart(w, r, db, params["boundary"], session)
-		return
+		// The first part is the document, the others are attachments.
+		parts = multipart.NewReader(r.Body, params["boundary"])
+		part, err := parts.NextPart()
+		if err != nil {
+			WriteError(w, http.StatusBadRequest, "multipart: missing JSON part: "+err.Error())
+			return
+		}
+		body = part
 	}
-
-	bodyBytes, err := io.ReadAll(r.Body)
+	bodyBytes, err := io.ReadAll(body)
 	if err != nil {
 		WriteError(w, http.StatusBadRequest, err.Error())
 		return
@@ -55,6 +63,10 @@ func (s *DBDocPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if doc == nil {
+		WriteError(w, http.StatusBadRequest, "document must be a JSON object")
+		return
+	}
 
 	query := r.URL.Query()
 	batch := query.Get("batch") == "ok"
@@ -63,33 +75,6 @@ func (s *DBDocPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	docID := resolveDocID(doc, r)
 	if docID == "" {
 		WriteError(w, http.StatusBadRequest, "missing _id")
-		return
-	}
-
-	// Extract inline base64 attachments before mapstructure touches _attachments.
-	type inlineAttach struct {
-		data        string
-		contentType string
-	}
-	var inlineAttachments map[string]inlineAttach
-
-	if rawAtts, ok := doc["_attachments"].(map[string]interface{}); ok {
-		inlineAttachments = make(map[string]inlineAttach)
-		for name, v := range rawAtts {
-			if m, ok := v.(map[string]interface{}); ok {
-				if data, ok := m["data"].(string); ok && data != "" {
-					ct, _ := m["content_type"].(string)
-					inlineAttachments[name] = inlineAttach{data: data, contentType: ct}
-					delete(m, "data") // don't persist base64 in doc metadata
-				}
-			}
-		}
-	}
-
-	var attachments map[string]*model.Attachment
-	err = mapstructure.Decode(doc["_attachments"], &attachments)
-	if err != nil {
-		WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -102,6 +87,21 @@ func (s *DBDocPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if CheckMaxDBSize(w, s.Config, r.Context(), db) {
+		return
+	}
+
+	attachments, cleanup, err := s.readAttachments(doc, parts)
+	defer cleanup()
+	if errors.Is(err, ErrLimitExceeded) {
+		WriteError(w, http.StatusRequestEntityTooLarge, "attachment_too_large")
+		return
+	}
+	if pathErr := (*fs.PathError)(nil); errors.As(err, &pathErr) {
+		WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -157,28 +157,6 @@ func (s *DBDocPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Write inline base64 attachments after the document exists in storage.
-	// Capture the rev from each PutAttachment call so we return the final rev.
-	for name, att := range inlineAttachments {
-		decoded, err := base64.StdEncoding.DecodeString(att.data)
-		if err != nil {
-			WriteError(w, http.StatusBadRequest, "bad base64 in attachment "+name)
-			return
-		}
-		if CheckMaxAttachmentSize(w, s.Config, int64(len(decoded))) {
-			return
-		}
-		rev, err = db.PutAttachment(r.Context(), docID, &model.Attachment{
-			Filename:    name,
-			ContentType: att.contentType,
-			Reader:      io.NopCloser(bytes.NewReader(decoded)),
-		})
-		if err != nil {
-			WriteError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-
 	status := http.StatusCreated
 	if batch {
 		status = http.StatusAccepted
@@ -192,118 +170,104 @@ func (s *DBDocPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *DBDocPut) handleMultipart(w http.ResponseWriter, r *http.Request, db port.Database, boundary string, session *model.Session) {
-	mr := multipart.NewReader(r.Body, boundary)
-
-	// Part 1: JSON document.
-	part, err := mr.NextPart()
-	if err != nil {
-		WriteError(w, http.StatusBadRequest, "multipart: missing JSON part: "+err.Error())
-		return
-	}
-	defer part.Close() //nolint:errcheck
-
-	partBytes, err := io.ReadAll(part)
-	if err != nil {
-		WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if CheckMaxDocumentSize(w, s.Config, int64(len(partBytes))) {
-		return
-	}
-
-	var doc map[string]interface{}
-	if err := json.Unmarshal(partBytes, &doc); err != nil {
-		WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	docID := resolveDocID(doc, r)
-	if docID == "" {
-		WriteError(w, http.StatusBadRequest, "missing _id")
-		return
-	}
-
-	if CheckMaxDBSize(w, s.Config, r.Context(), db) {
-		return
-	}
-
-	mdoc := &model.Document{
-		ID:      docID,
-		Data:    doc,
-		Deleted: isTruthy(doc["_deleted"]),
-	}
-
-	// Hash plaintext passwords in _users docs before validation and storage.
-	if !mdoc.Deleted {
-		if err := hashUserPassword(db.Name(), mdoc); err != nil {
-			WriteError(w, http.StatusInternalServerError, err.Error())
-			return
+// readAttachments returns the attachments of the document. Their content is
+// either part of the document as base64 or follows in the remaining parts of a
+// multipart request. It is removed from doc, so that only the metadata remains.
+//
+// The parts are buffered in temporary files, because the document has to be
+// written together with its attachments. The returned function removes them and
+// is never nil.
+func (s *DBDocPut) readAttachments(doc map[string]interface{}, parts *multipart.Reader) (atts map[string]*model.Attachment, cleanup func(), err error) {
+	var files []*os.File
+	cleanup = func() {
+		for _, f := range files {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
 		}
 	}
+	limit := configInt64(s.Config, "couchdb", "max_attachment_size")
 
-	// Run validate_doc_update for non-local docs.
-	if !isLocalDoc(docID) {
-		var oldDoc *model.Document
-		if existing, err := db.GetDocument(r.Context(), docID); err == nil && existing != nil && !existing.Deleted {
-			oldDoc = existing
+	rawAtts, _ := doc["_attachments"].(map[string]interface{})
+	if len(rawAtts) == 0 && parts == nil {
+		return nil, cleanup, nil
+	}
+	atts = model.ParseAttachments(rawAtts)
+	follows := make(map[string]bool)
+	for name, att := range atts {
+		raw := rawAtts[name].(map[string]interface{})
+		if isTruthy(raw["follows"]) {
+			follows[name] = true
 		}
-		if err := ValidateDocUpdate(r.Context(), db, s.Logger, mdoc, oldDoc, session); err != nil {
-			if writeValidationError(w, err) {
-				return
+		if _, ok := raw["data"]; ok {
+			// Check it here to tell invalid requests from other errors.
+			content := io.Reader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(att.Data)))
+			if att.Encoding == "gzip" {
+				if content, err = gzip.NewReader(content); err != nil {
+					return nil, cleanup, fmt.Errorf("bad gzip in attachment %s: %w", name, err)
+				}
+			}
+			_, err := io.Copy(io.Discard, newLimitedReadCloser(io.NopCloser(content), limit))
+			if errors.Is(err, ErrLimitExceeded) {
+				return nil, cleanup, err
+			}
+			if err != nil {
+				return nil, cleanup, fmt.Errorf("bad base64 in attachment %s: %w", name, err)
+			}
+			if att.Data == "" { // an empty attachment is valid
+				att.Reader = io.NopCloser(strings.NewReader(""))
 			}
 		}
+		delete(raw, "data")
+		delete(raw, "follows")
 	}
 
-	rev, err := db.PutDocument(r.Context(), mdoc)
-	if errors.Is(err, storage.ErrConflict) {
-		WriteError(w, http.StatusConflict, err.Error())
-		return
-	}
-	if err != nil {
-		WriteError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	// Parts 2+: binary attachment bodies.
-	for {
-		part, err := mr.NextPart()
+	for parts != nil {
+		part, err := parts.NextPart()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			WriteError(w, http.StatusBadRequest, "multipart: "+err.Error())
-			return
+			return nil, cleanup, fmt.Errorf("multipart: %w", err)
+		}
+		name := filenameFromPart(part)
+		if name == "" {
+			return nil, cleanup, errors.New("multipart: attachment without filename")
+		}
+		att, ok := atts[name]
+		if !ok {
+			att = &model.Attachment{Encoding: part.Header.Get("Content-Encoding")}
+			atts[name] = att
+		}
+		if att.ContentType == "" {
+			att.ContentType = part.Header.Get("Content-Type")
 		}
 
-		filename := filenameFromPart(part)
-		ct := part.Header.Get("Content-Type")
-
-		attLimit := configInt64(s.Config, "couchdb", "max_attachment_size")
-		reader := newLimitedReadCloser(io.NopCloser(part), attLimit)
-
-		rev, err = db.PutAttachment(r.Context(), docID, &model.Attachment{
-			Filename:    filename,
-			ContentType: ct,
-			Reader:      reader,
-		})
-		if errors.Is(err, ErrLimitExceeded) {
-			WriteError(w, http.StatusRequestEntityTooLarge, "attachment_too_large")
-			return
+		content := io.Reader(part)
+		if att.Encoding == "gzip" {
+			if content, err = gzip.NewReader(part); err != nil {
+				return nil, cleanup, fmt.Errorf("bad gzip in attachment %s: %w", name, err)
+			}
+			att.Encoding = ""
 		}
+		f, err := os.CreateTemp("", "goydb-att-*")
 		if err != nil {
-			WriteError(w, http.StatusInternalServerError, err.Error())
-			return
+			return nil, cleanup, err
 		}
+		files = append(files, f)
+		if _, err := io.Copy(f, newLimitedReadCloser(io.NopCloser(content), limit)); err != nil {
+			return nil, cleanup, fmt.Errorf("attachment %s: %w", name, err)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, cleanup, err
+		}
+		att.Data = ""
+		att.Reader = f
+		delete(follows, name)
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]interface{}{ // nolint: errcheck
-		"ok":  true,
-		"id":  docID,
-		"rev": rev,
-	})
+	for name := range follows {
+		return nil, cleanup, fmt.Errorf("content of attachment %s is missing", name)
+	}
+	return atts, cleanup, nil
 }
 
 // resolveDocID extracts the document ID from the URL path variable (authoritative)

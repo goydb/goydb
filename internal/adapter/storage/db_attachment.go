@@ -99,40 +99,76 @@ func decAttRef(tx port.EngineWriteTransaction, digest string) (int64, error) {
 // Database attachment operations.
 // ---------------------------------------------------------------------------
 
-func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.Attachment) (string, error) {
-	defer func() { _ = att.Reader.Close() }()
+// stagedBlob is attachment content that isn't at its final location yet.
+type stagedBlob struct {
+	path   string
+	digest string
+	length int64
+}
 
-	// 1. Stream content to a temp file, compute MD5 digest.
+// stageBlob writes content to a temporary file. The caller has to discard it.
+func (d *Database) stageBlob(content io.Reader) (*stagedBlob, error) {
 	tmpDir := filepath.Join(d.databaseDir, AttachmentDir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		return "", err
+		return nil, err
 	}
 	tmpFile, err := os.CreateTemp(tmpDir, "att-*")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	tmpPath := tmpFile.Name()
-	defer func() { _ = os.Remove(tmpPath) }() // no-op once renamed
+	b := &stagedBlob{path: tmpFile.Name()}
 
 	sum := md5.New()
-	n, err := io.Copy(tmpFile, io.TeeReader(att.Reader, sum))
-	_ = tmpFile.Close()
+	b.length, err = io.Copy(tmpFile, io.TeeReader(content, sum))
+	if cerr := tmpFile.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		b.discard()
+		return nil, err
+	}
+	b.digest = hex.EncodeToString(sum.Sum(nil))
+	return b, nil
+}
+
+// discard removes the temporary file. It's a no-op after publishBlob.
+func (b *stagedBlob) discard() { _ = os.Remove(b.path) }
+
+// publishBlob moves the blob to its content-addressed location. This has to
+// happen in the transaction that stores the reference to it, otherwise Purge
+// could remove it in between.
+func (d *Database) publishBlob(b *stagedBlob) error {
+	if err := os.MkdirAll(d.blobDir(b.digest), 0755); err != nil {
+		return err
+	}
+	return os.Rename(b.path, d.blobPath(b.digest))
+}
+
+// storeBlob writes content to its content-addressed location.
+func (d *Database) storeBlob(content io.Reader) (digest string, length int64, err error) {
+	b, err := d.stageBlob(content)
+	if err != nil {
+		return "", 0, err
+	}
+	defer b.discard()
+	return b.digest, b.length, d.publishBlob(b)
+}
+
+func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.Attachment) (string, error) {
+	defer func(rd io.Closer) { _ = rd.Close() }(att.Reader)
+
+	// Store the content first, a slow client must not block other writes.
+	blob, err := d.stageBlob(att.Reader)
 	if err != nil {
 		return "", err
 	}
-	att.Digest = hex.EncodeToString(sum.Sum(nil))
-	att.Length = n
+	defer blob.discard()
+	att.Digest = blob.digest
+	att.Length = blob.length
+	att.Reader = nil
 	att.Stub = true
 
-	// 2. Move temp file into the content-addressed location (idempotent).
-	if err := os.MkdirAll(d.blobDir(att.Digest), 0755); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpPath, d.blobPath(att.Digest)); err != nil {
-		return "", err
-	}
-
-	// 3. Update ref counts and document in a single bbolt transaction.
+	// Update ref counts and document in a single transaction.
 	var oldDigestToClean string
 	var rev string
 	err = d.Transaction(ctx, func(tx port.DatabaseTx) error {
@@ -142,6 +178,10 @@ func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.A
 		}
 		if doc == nil {
 			return ErrNotFound
+		}
+
+		if err := d.publishBlob(blob); err != nil {
+			return err
 		}
 
 		// Increment ref count for the new blob.
@@ -176,7 +216,7 @@ func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.A
 		return "", err
 	}
 
-	// 4. Post-commit: remove the old blob if its ref count hit 0.
+	// Post-commit: remove the old blob if its ref count hit 0.
 	if oldDigestToClean != "" {
 		_ = os.Remove(d.blobPath(oldDigestToClean))
 	}

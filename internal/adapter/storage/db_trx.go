@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,7 +60,8 @@ type Transaction struct {
 type writtenDoc struct {
 	// committed is the document before the transaction, nil if there was none.
 	committed *model.Document
-	// current is the winning revision after the last write.
+	// current is the winning revision after the last write, nil if the
+	// document has been purged.
 	current *model.Document
 	// merged is set if the write changed the leaves in a way that rules out
 	// another write in the same transaction.
@@ -121,6 +121,9 @@ func (tx *Transaction) updateIndices(ctx context.Context) error {
 				if err := idx.DocumentDeleted(ctx, tx, w.committed); err != nil {
 					return err
 				}
+			}
+			if w.current == nil {
+				continue
 			}
 			if err := idx.DocumentStored(ctx, tx, w.current); err != nil {
 				return err
@@ -307,6 +310,10 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		}
 	}
 
+	if err := tx.storeInlineAttachments(doc); err != nil {
+		return "", err
+	}
+
 	if doc.IsLocalDoc() {
 		// _local docs use a simple 0-N revision scheme (no content hash).
 		// They don't participate in the changes feed, views, or replication
@@ -448,6 +455,53 @@ func (tx *Transaction) GetDocument(ctx context.Context, docID string) (*model.Do
 	return &doc, nil
 }
 
+// storeInlineAttachments stores the content that attachments of doc may carry,
+// either as base64 or as a reader, updates the reference counts and replaces the
+// entries with stubs.
+func (tx *Transaction) storeInlineAttachments(doc *model.Document) error {
+	found := false
+	for name, att := range doc.Attachments {
+		if att == nil || att.Data == "" && att.Reader == nil {
+			continue
+		}
+		found = true
+		content := io.Reader(att.Reader)
+		if att.Reader == nil {
+			raw, err := base64.StdEncoding.DecodeString(att.Data)
+			if err != nil {
+				return fmt.Errorf("invalid base64 attachment data for %q: %w", name, err)
+			}
+			content = bytes.NewReader(raw)
+		}
+		if att.Encoding == "gzip" {
+			gr, err := gzip.NewReader(content)
+			if err != nil {
+				return fmt.Errorf("gzip open for attachment %q: %w", name, err)
+			}
+			content = gr
+			att.Encoding = "" // store uncompressed; goydb has no gzip storage layer
+		}
+		digest, length, err := tx.Database.storeBlob(content)
+		if err != nil {
+			return fmt.Errorf("store attachment %q: %w", name, err)
+		}
+		// Track the reference count within the transaction.
+		if err := tx.addAttRef(digest); err != nil {
+			return err
+		}
+		// Replace inline entry with a stub.
+		att.Data = ""
+		att.Reader = nil // has to be closed by the caller
+		att.Digest = digest
+		att.Length = length
+		att.Stub = true
+	}
+	if found && doc.Data != nil {
+		doc.Data["_attachments"] = doc.Attachments // without the content
+	}
+	return nil
+}
+
 // PutDocumentForReplication stores a document preserving its existing revision.
 // It skips conflict checks and does not generate a new revision, which is needed
 // when replicating with new_edits=false.  Concurrent leaf revisions (conflicts)
@@ -507,52 +561,8 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 		doc.RevHistory = []string{doc.Rev}
 	}
 
-	// Handle inline attachment data (base64-encoded) carried by the replicator.
-	// Decode the data, write the blob to disk, update ref-counts, and replace
-	// the inline entry with a proper stub before storing the document.
-	for name, att := range doc.Attachments {
-		if att == nil || att.Data == "" {
-			continue
-		}
-		raw, err := base64.StdEncoding.DecodeString(att.Data)
-		if err != nil {
-			return fmt.Errorf("invalid base64 attachment data for %q: %w", name, err)
-		}
-		if att.Encoding == "gzip" {
-			gr, err := gzip.NewReader(bytes.NewReader(raw))
-			if err != nil {
-				return fmt.Errorf("gzip open for attachment %q: %w", name, err)
-			}
-			raw, err = io.ReadAll(gr)
-			_ = gr.Close()
-			if err != nil {
-				return fmt.Errorf("gzip decompress attachment %q: %w", name, err)
-			}
-			att.Encoding = "" // store uncompressed; goydb has no gzip storage layer
-		}
-		// Compute content-addressed digest.
-		sum := md5.New()
-		sum.Write(raw)
-		digest := hex.EncodeToString(sum.Sum(nil))
-		// Write blob to the content-addressed filesystem location.
-		if err := os.MkdirAll(tx.Database.blobDir(digest), 0755); err != nil {
-			return fmt.Errorf("mkdir for attachment %q: %w", name, err)
-		}
-		blobDest := tx.Database.blobPath(digest)
-		if _, statErr := os.Stat(blobDest); os.IsNotExist(statErr) {
-			if err := os.WriteFile(blobDest, raw, 0644); err != nil {
-				return fmt.Errorf("write attachment blob %q: %w", name, err)
-			}
-		}
-		// Track the reference count within the transaction.
-		if err := tx.addAttRef(digest); err != nil {
-			return err
-		}
-		// Replace inline entry with a stub.
-		att.Data = ""
-		att.Digest = digest
-		att.Length = int64(len(raw))
-		att.Stub = true
+	if err := tx.storeInlineAttachments(doc); err != nil {
+		return err
 	}
 
 	// Build the leaf set in memory.
