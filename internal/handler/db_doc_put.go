@@ -182,7 +182,7 @@ func (s *DBDocPut) readAttachments(doc map[string]interface{}, parts *multipart.
 	cleanup = func() {
 		for _, f := range files {
 			_ = f.Close()
-			_ = os.Remove(f.Name())
+			_ = os.Remove(f.Name()) //nolint:forbidigo // not a name from the request
 		}
 	}
 	limit := configInt64(s.Config, "couchdb", "max_attachment_size")
@@ -249,7 +249,7 @@ func (s *DBDocPut) readAttachments(doc map[string]interface{}, parts *multipart.
 			}
 			att.Encoding = ""
 		}
-		f, err := os.CreateTemp("", "goydb-att-*")
+		f, err := os.CreateTemp("", "goydb-att-*") //nolint:forbidigo // not a name from the request
 		if err != nil {
 			return nil, cleanup, err
 		}

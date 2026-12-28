@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/handler"
 	"github.com/goydb/goydb/internal/service"
@@ -39,7 +38,7 @@ import (
 func (gdb *Goydb) NewLocalClient(name string, opts ...client.Option) (*client.Client, func() error, error) {
 	password := deriveSecret("password", name)
 
-	r := mux.NewRouter()
+	r := handler.NewRouter()
 	err := handler.Router{
 		Storage:      gdb.Storage,
 		SessionStore: sessions.NewCookieStore([]byte(deriveSecret("cookie", name))),

@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -68,7 +67,7 @@ func setupMultiAuthTest(t *testing.T, opts ...storage.StorageOption) (*storage.S
 	s, err := storage.Open(t.TempDir(), append([]storage.StorageOption{storage.WithLogger(log)}, opts...)...)
 	require.NoError(t, err)
 
-	r := mux.NewRouter()
+	r := NewRouter()
 	err = Router{
 		Storage:      s,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),

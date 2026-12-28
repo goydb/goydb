@@ -1,9 +1,54 @@
 version: "2"
 
 linters:
+  enable:
+    - forbidigo
+  settings:
+    forbidigo:
+      # File names are often derived from names that clients choose. Access files
+      # with internal/datadir, which confines them to a directory. Files that
+      # legitimately need direct access are listed in the exclusions below.
+      analyze-types: true
+      forbid:
+        - pattern: ^os\.(Chmod|Chown|Chtimes|CopyFS|Create|CreateTemp|DirFS|Link|Lstat|Mkdir|MkdirAll|MkdirTemp|Open|OpenFile|OpenInRoot|OpenRoot|ReadDir|ReadFile|Readlink|Remove|RemoveAll|Rename|Stat|Symlink|Truncate|WriteFile)$
+          pkg: ^os$
+          msg: use internal/datadir to access files
+        - pattern: ^ioutil\.
+          pkg: ^io/ioutil$
+          msg: use internal/datadir to access files
+        - pattern: ^filepath\.(Glob|Walk|WalkDir)$
+          pkg: ^path/filepath$
+          msg: use internal/datadir to access files
+        - pattern: ^http\.(Dir|ServeFile)$
+          pkg: ^net/http$
+          msg: use internal/datadir to access files
+        - pattern: ^bleve\.(New|NewUsing|Open|OpenUsing)$
+          pkg: ^github\.com/blevesearch/bleve/v2$
+          msg: resolve the path with internal/datadir
+        - pattern: ^(bolt|bbolt)\.Open$
+          pkg: ^go\.etcd\.io/bbolt$
+          msg: resolve the path with internal/datadir
+        - pattern: ^sql\.Open$
+          pkg: ^database/sql$
+          msg: resolve the path with internal/datadir
   exclusions:
     rules:
       # Ignore unchecked errors in test helpers (cleanup defers, test writers)
       - path: _test\.go
         linters:
           - errcheck
+          - forbidigo
+      - path: ^internal/datadir/
+        linters: [forbidigo]
+      # Get their path from internal/datadir.
+      - path: ^internal/adapter/storage/(bbolt|sqlite)/db\.go$
+        linters: [forbidigo]
+      - path: ^internal/adapter/index/db_index_search\.go$
+        linters: [forbidigo]
+      # Paths set by the operator, not derived from names in requests.
+      - path: ^(cmd|pkg/public|pkg/unixhttp)/
+        linters: [forbidigo]
+      - path: ^internal/handler/config_store\.go$
+        linters: [forbidigo]
+      - path: ^internal/adapter/logger/std_logger\.go$
+        linters: [forbidigo]

@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -43,7 +42,7 @@ func setupTestServer(t *testing.T) *client.Client {
 	require.NoError(t, err)
 	require.NoError(t, stor.EnsureSystemDatabases(context.Background()))
 
-	r := mux.NewRouter()
+	r := handler.NewRouter()
 	err = handler.Router{
 		Storage:      stor,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),
@@ -80,7 +79,7 @@ func setupUnixTestServer(t *testing.T) *client.Client {
 	require.NoError(t, err)
 	require.NoError(t, stor.EnsureSystemDatabases(context.Background()))
 
-	r := mux.NewRouter()
+	r := handler.NewRouter()
 	err = handler.Router{
 		Storage:      stor,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),
@@ -478,7 +477,7 @@ func setupSocketPairServer(t *testing.T) *client.Client {
 	require.NoError(t, err)
 	require.NoError(t, stor.EnsureSystemDatabases(context.Background()))
 
-	r := mux.NewRouter()
+	r := handler.NewRouter()
 	err = handler.Router{
 		Storage:      stor,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),

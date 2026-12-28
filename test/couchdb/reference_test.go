@@ -28,7 +28,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -258,7 +257,7 @@ func startGoydb(t *testing.T) (r ref, stop func()) {
 	require.NoError(t, err)
 	require.NoError(t, s.EnsureSystemDatabases(t.Context()))
 
-	router := mux.NewRouter()
+	router := handler.NewRouter()
 	err = handler.Router{
 		Storage:      s,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),

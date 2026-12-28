@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -30,8 +29,7 @@ func setupSlashTest(t *testing.T) (*storage.Storage, *client.Client, func()) {
 	s, err := storage.Open(t.TempDir(), storage.WithLogger(log))
 	require.NoError(t, err)
 
-	r := mux.NewRouter()
-	r.UseEncodedPath()
+	r := NewRouter()
 	err = Router{
 		Storage:      s,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),

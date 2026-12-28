@@ -37,6 +37,12 @@ func openAttStorage(t *testing.T) (dir string, s *Storage, db *Database, cleanup
 	return dir, s, s.dbs["testdb"], cleanup
 }
 
+// blobPath returns the full path of a blob.
+func (d *Database) blobPath(digest string) string {
+	h := digestHex(digest)
+	return filepath.Join(string(d.databaseDir), AttachmentDir, h[0:2], h[2:4], h[4:])
+}
+
 // putDocAndAtt creates a document then adds an attachment to it, returning the
 // doc rev after the attachment write and the stored blob digest.
 func putDocAndAtt(t *testing.T, db *Database, docID, filename, content string) (rev, digest string) {
@@ -75,7 +81,7 @@ func TestPutAttachment_BlobAtDigestPath(t *testing.T) {
 	assert.NoError(t, err, "blob should exist at digest path %s", blobPath)
 
 	// Old per-document path must NOT exist.
-	oldPath := filepath.Join(db.databaseDir, AttachmentDir, "doc1", "file.txt")
+	oldPath := filepath.Join(string(db.databaseDir), AttachmentDir, "doc1", "file.txt")
 	_, err = os.Stat(oldPath)
 	assert.True(t, os.IsNotExist(err), "old per-doc path should not exist")
 }

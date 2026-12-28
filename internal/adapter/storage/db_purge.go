@@ -54,7 +54,7 @@ func (d *Database) Purge(ctx context.Context, revs map[string][]string) (map[str
 
 	// Still holding the lock, so that no new document can refer to them.
 	for _, digest := range blobs {
-		if err := os.Remove(d.blobPath(digest)); err != nil && !os.IsNotExist(err) {
+		if err := d.removeBlob(digest); err != nil && !os.IsNotExist(err) {
 			d.logger.Warnf(ctx, "failed to remove purged attachment", "digest", digest, "error", err)
 		}
 	}

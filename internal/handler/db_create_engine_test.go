@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -27,7 +26,7 @@ func setupDBCreateEngineTest(t *testing.T) (*ConfigStore, *pkgclient.Client, fun
 
 	cs := NewConfigStore("", log)
 
-	r := mux.NewRouter()
+	r := NewRouter()
 	err = Router{
 		Storage:      s,
 		Config:       cs,

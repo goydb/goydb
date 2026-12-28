@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -33,7 +32,7 @@ func setupClientTest(t *testing.T, storageOpts ...storage.StorageOption) (*clien
 	s, err := storage.Open(t.TempDir(), opts...)
 	require.NoError(t, err)
 
-	r := mux.NewRouter()
+	r := NewRouter()
 	err = Router{
 		Storage:      s,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),

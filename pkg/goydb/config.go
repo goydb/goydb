@@ -164,8 +164,7 @@ func (c *Config) BuildDatabase() (*Goydb, error) {
 	gdb.Storage = s
 	gdb.Config = cs
 
-	r := mux.NewRouter()
-	r.UseEncodedPath()
+	r := handler.NewRouter()
 	for _, c := range c.Containers {
 		err = public.MountContainer(r, c)
 		if err != nil {
