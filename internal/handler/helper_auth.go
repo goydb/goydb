@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/gorilla/mux"
 	"github.com/goydb/goydb/pkg/model"
@@ -144,6 +145,39 @@ func sessionListed(s *model.Session, names, roles []string) bool {
 	return slices.ContainsFunc(roles, func(role string) bool {
 		return slices.Contains(s.Roles, role)
 	})
+}
+
+// isDatabaseAdmin reports whether the session has admin access to db, either as
+// server admin or by the security object.
+func isDatabaseAdmin(ctx context.Context, db port.Database, s *model.Session) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	if s.IsServerAdmin() {
+		return true, nil
+	}
+	sec, err := db.GetSecurity(ctx)
+	if err != nil {
+		return false, err
+	}
+	return sessionListed(s, sec.Admins.Names, sec.Admins.Roles), nil
+}
+
+// checkDesignDocWrite returns an ErrUnauthorized if docID is a design document
+// and the session isn't an admin of the database. Design documents contain code
+// that runs on the server and rules that apply to all users.
+func checkDesignDocWrite(ctx context.Context, db port.Database, docID string, s *model.Session) error {
+	if !strings.HasPrefix(docID, string(model.DesignDocPrefix)) {
+		return nil
+	}
+	admin, err := isDatabaseAdmin(ctx, db, s)
+	if err != nil {
+		return err
+	}
+	if !admin {
+		return &model.ErrUnauthorized{Msg: "You are not a db or server admin."}
+	}
+	return nil
 }
 
 // isOwnUserDocRequest reports whether the request addresses exactly the

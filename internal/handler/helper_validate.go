@@ -38,6 +38,10 @@ func validateDocUpdate(ctx context.Context, db port.Database, logger port.Logger
 	newDoc, oldDoc *model.Document,
 	session *model.Session, config *ConfigStore, isReplication bool) error {
 
+	if err := checkDesignDocWrite(ctx, db, newDoc.ID, session); err != nil {
+		return err
+	}
+
 	// When replicating, check the global config flag.
 	globalEnabled := false
 	if isReplication && config != nil {
@@ -110,6 +114,9 @@ func validateAttachmentUpdate(ctx context.Context, db port.Database, logger port
 	docID string, session *model.Session) error {
 	if isLocalDoc(docID) {
 		return nil
+	}
+	if err := checkDesignDocWrite(ctx, db, docID, session); err != nil {
+		return err
 	}
 	doc, err := liveDocument(ctx, db, docID)
 	if err != nil || doc == nil {

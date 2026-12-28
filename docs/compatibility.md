@@ -86,9 +86,9 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 | POST | `/{db}/_bulk_get` | **Yes** | Bulk document retrieval by ID/rev; supports `revs`, `latest`, `attachments`; without `rev` only the winning revision is returned |
 | PUT/POST | `/{db}/_bulk_docs` | **Partially** | Supports `docs`, `new_edits`; `new_edits=false` creates proper conflict leaves in `doc_leaves` bucket with CouchDB-compatible winner selection (highest generation, then lexicographic hash); per-document `error`/`reason` fields returned on conflict or not-found; missing `all_or_nothing` (deprecated) |
 | POST | `/{db}/_find` | **Yes** | Supports `selector`, `limit`, `skip`, `bookmark`, `execution_stats`, `fields` projection, `sort` (asc/desc), `use_index` hint; equality conditions use Mango index when available; `r`, `q`, `conflicts`, `stable`, `update` accepted as single-node no-ops |
-| POST | `/{db}/_index` | **Yes** | Creates Mango (json) index in a design document; returns `result=created` or `result=exists` |
+| POST | `/{db}/_index` | **Yes** | Requires a database admin. Creates Mango (json) index in a design document; returns `result=created` or `result=exists` |
 | GET | `/{db}/_index` | **Yes** | Lists all Mango indexes plus built-in `_all_docs` special index |
-| DELETE | `/{db}/_index/{ddoc}/json/{name}` | **Yes** | Deletes a named Mango index from the design document |
+| DELETE | `/{db}/_index/{ddoc}/json/{name}` | **Yes** | Requires a database admin. Deletes a named Mango index from the design document |
 | POST | `/{db}/_explain` | **Yes** | Returns query plan with index, selector, opts |
 | GET | `/{db}/_shards` | **Yes** | Single shard covering full range |
 | GET | `/{db}/_shards/{docid}` | **Yes** | Returns single shard range and node |
@@ -139,8 +139,8 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 |--------|----------|--------|-------|
 | HEAD | `/{db}/_design/{ddoc}` | **Yes** | |
 | GET | `/{db}/_design/{ddoc}` | **Yes** | |
-| PUT | `/{db}/_design/{ddoc}` | **Yes** | |
-| DELETE | `/{db}/_design/{ddoc}` | **Yes** | |
+| PUT | `/{db}/_design/{ddoc}` | **Yes** | Requires a database admin. |
+| DELETE | `/{db}/_design/{ddoc}` | **Yes** | Requires a database admin. |
 | COPY | `/{db}/_design/{ddoc}` | **Yes** | Copies source to destination specified in `Destination` header |
 | HEAD | `/{db}/_design/{ddoc}/{attname}` | **Yes** | Returns `ETag`, `Content-Type`, `Content-Length`; no body |
 | GET | `/{db}/_design/{ddoc}/{attname}` | **Yes** | Returns attachment binary with `ETag` and `Content-Length`; accepts `rev` query param; supports HTTP Range requests |
