@@ -80,34 +80,7 @@ func (doc *Document) UnmarshalJSON(data []byte) error {
 		case "_attachments":
 			// Handle attachments separately
 			if attachments, ok := value.(map[string]interface{}); ok {
-				doc.Attachments = make(map[string]*Attachment)
-				for name, attData := range attachments {
-					if attMap, ok := attData.(map[string]interface{}); ok {
-						att := &Attachment{}
-						if contentType, ok := attMap["content_type"].(string); ok {
-							att.ContentType = contentType
-						}
-						if length, ok := attMap["length"].(float64); ok {
-							att.Length = int64(length)
-						}
-						if stub, ok := attMap["stub"].(bool); ok {
-							att.Stub = stub
-						}
-						if digest, ok := attMap["digest"].(string); ok {
-							att.Digest = digest
-						}
-						if revpos, ok := attMap["revpos"].(float64); ok {
-							att.Revpos = int(revpos)
-						}
-						if encoding, ok := attMap["encoding"].(string); ok {
-							att.Encoding = encoding
-						}
-						if data, ok := attMap["data"].(string); ok {
-							att.Data = data
-						}
-						doc.Attachments[name] = att
-					}
-				}
+				doc.Attachments = ParseAttachments(attachments)
 			}
 		}
 		// Always store in Data for consistent document representation
@@ -115,6 +88,39 @@ func (doc *Document) UnmarshalJSON(data []byte) error {
 	}
 
 	return nil
+}
+
+// ParseAttachments converts the decoded JSON value of _attachments.
+func ParseAttachments(attachments map[string]interface{}) map[string]*Attachment {
+	out := make(map[string]*Attachment, len(attachments))
+	for name, attData := range attachments {
+		if attMap, ok := attData.(map[string]interface{}); ok {
+			att := &Attachment{}
+			if contentType, ok := attMap["content_type"].(string); ok {
+				att.ContentType = contentType
+			}
+			if length, ok := attMap["length"].(float64); ok {
+				att.Length = int64(length)
+			}
+			if stub, ok := attMap["stub"].(bool); ok {
+				att.Stub = stub
+			}
+			if digest, ok := attMap["digest"].(string); ok {
+				att.Digest = digest
+			}
+			if revpos, ok := attMap["revpos"].(float64); ok {
+				att.Revpos = int(revpos)
+			}
+			if encoding, ok := attMap["encoding"].(string); ok {
+				att.Encoding = encoding
+			}
+			if data, ok := attMap["data"].(string); ok {
+				att.Data = data
+			}
+			out[name] = att
+		}
+	}
+	return out
 }
 
 // MarshalJSON implements custom JSON marshaling for Document, mirroring

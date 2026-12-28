@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,7 +60,8 @@ type Transaction struct {
 type writtenDoc struct {
 	// committed is the document before the transaction, nil if there was none.
 	committed *model.Document
-	// current is the winning revision after the last write.
+	// current is the winning revision after the last write, nil if the
+	// document has been purged.
 	current *model.Document
 	// merged is set if the write changed the leaves in a way that rules out
 	// another write in the same transaction.
@@ -121,6 +121,9 @@ func (tx *Transaction) updateIndices(ctx context.Context) error {
 				if err := idx.DocumentDeleted(ctx, tx, w.committed); err != nil {
 					return err
 				}
+			}
+			if w.current == nil {
+				continue
 			}
 			if err := idx.DocumentStored(ctx, tx, w.current); err != nil {
 				return err
@@ -307,6 +310,10 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		}
 	}
 
+	if err := tx.storeInlineAttachments(doc); err != nil {
+		return "", err
+	}
+
 	if doc.IsLocalDoc() {
 		// _local docs use a simple 0-N revision scheme (no content hash).
 		// They don't participate in the changes feed, views, or replication
@@ -327,10 +334,6 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		tx.markWritten(oldDoc, doc)
 
 		return
-	}
-
-	if err := tx.storeInlineAttachments(doc); err != nil {
-		return "", err
 	}
 
 	// find next sequences (rev, changes)
@@ -452,45 +455,35 @@ func (tx *Transaction) GetDocument(ctx context.Context, docID string) (*model.Do
 	return &doc, nil
 }
 
-// storeInlineAttachments decodes the base64 content that attachments of doc may
-// carry, writes the blobs to disk, updates the reference counts and replaces
-// the inline entries with stubs.
+// storeInlineAttachments stores the content that attachments of doc may carry,
+// either as base64 or as a reader, updates the reference counts and replaces the
+// entries with stubs.
 func (tx *Transaction) storeInlineAttachments(doc *model.Document) error {
 	found := false
 	for name, att := range doc.Attachments {
-		if att == nil || att.Data == "" {
+		if att == nil || att.Data == "" && att.Reader == nil {
 			continue
 		}
 		found = true
-		raw, err := base64.StdEncoding.DecodeString(att.Data)
-		if err != nil {
-			return fmt.Errorf("invalid base64 attachment data for %q: %w", name, err)
+		content := io.Reader(att.Reader)
+		if att.Reader == nil {
+			raw, err := base64.StdEncoding.DecodeString(att.Data)
+			if err != nil {
+				return fmt.Errorf("invalid base64 attachment data for %q: %w", name, err)
+			}
+			content = bytes.NewReader(raw)
 		}
 		if att.Encoding == "gzip" {
-			gr, err := gzip.NewReader(bytes.NewReader(raw))
+			gr, err := gzip.NewReader(content)
 			if err != nil {
 				return fmt.Errorf("gzip open for attachment %q: %w", name, err)
 			}
-			raw, err = io.ReadAll(gr)
-			_ = gr.Close()
-			if err != nil {
-				return fmt.Errorf("gzip decompress attachment %q: %w", name, err)
-			}
+			content = gr
 			att.Encoding = "" // store uncompressed; goydb has no gzip storage layer
 		}
-		// Compute content-addressed digest.
-		sum := md5.New()
-		sum.Write(raw)
-		digest := hex.EncodeToString(sum.Sum(nil))
-		// Write blob to the content-addressed filesystem location.
-		if err := os.MkdirAll(tx.Database.blobDir(digest), 0755); err != nil {
-			return fmt.Errorf("mkdir for attachment %q: %w", name, err)
-		}
-		blobDest := tx.Database.blobPath(digest)
-		if _, statErr := os.Stat(blobDest); os.IsNotExist(statErr) {
-			if err := os.WriteFile(blobDest, raw, 0644); err != nil {
-				return fmt.Errorf("write attachment blob %q: %w", name, err)
-			}
+		digest, length, err := tx.Database.storeBlob(content)
+		if err != nil {
+			return fmt.Errorf("store attachment %q: %w", name, err)
 		}
 		// Track the reference count within the transaction.
 		if err := tx.addAttRef(digest); err != nil {
@@ -498,8 +491,9 @@ func (tx *Transaction) storeInlineAttachments(doc *model.Document) error {
 		}
 		// Replace inline entry with a stub.
 		att.Data = ""
+		att.Reader = nil // has to be closed by the caller
 		att.Digest = digest
-		att.Length = int64(len(raw))
+		att.Length = length
 		att.Stub = true
 	}
 	if found && doc.Data != nil {
