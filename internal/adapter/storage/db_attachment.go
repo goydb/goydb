@@ -99,42 +99,72 @@ func decAttRef(tx port.EngineWriteTransaction, digest string) (int64, error) {
 // Database attachment operations.
 // ---------------------------------------------------------------------------
 
-// storeBlob writes content to its content-addressed location.
-func (d *Database) storeBlob(content io.Reader) (digest string, length int64, err error) {
+// stagedBlob is attachment content that isn't at its final location yet.
+type stagedBlob struct {
+	path   string
+	digest string
+	length int64
+}
+
+// stageBlob writes content to a temporary file. The caller has to discard it.
+func (d *Database) stageBlob(content io.Reader) (*stagedBlob, error) {
 	tmpDir := filepath.Join(d.databaseDir, AttachmentDir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	tmpFile, err := os.CreateTemp(tmpDir, "att-*")
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
-	defer func() { _ = os.Remove(tmpFile.Name()) }() // no-op once renamed
+	b := &stagedBlob{path: tmpFile.Name()}
 
 	sum := md5.New()
-	length, err = io.Copy(tmpFile, io.TeeReader(content, sum))
+	b.length, err = io.Copy(tmpFile, io.TeeReader(content, sum))
 	if cerr := tmpFile.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
+		b.discard()
+		return nil, err
+	}
+	b.digest = hex.EncodeToString(sum.Sum(nil))
+	return b, nil
+}
+
+// discard removes the temporary file. It's a no-op after publishBlob.
+func (b *stagedBlob) discard() { _ = os.Remove(b.path) }
+
+// publishBlob moves the blob to its content-addressed location. This has to
+// happen in the transaction that stores the reference to it, otherwise Purge
+// could remove it in between.
+func (d *Database) publishBlob(b *stagedBlob) error {
+	if err := os.MkdirAll(d.blobDir(b.digest), 0755); err != nil {
+		return err
+	}
+	return os.Rename(b.path, d.blobPath(b.digest))
+}
+
+// storeBlob writes content to its content-addressed location.
+func (d *Database) storeBlob(content io.Reader) (digest string, length int64, err error) {
+	b, err := d.stageBlob(content)
+	if err != nil {
 		return "", 0, err
 	}
-	digest = hex.EncodeToString(sum.Sum(nil))
-	if err := os.MkdirAll(d.blobDir(digest), 0755); err != nil {
-		return "", 0, err
-	}
-	return digest, length, os.Rename(tmpFile.Name(), d.blobPath(digest))
+	defer b.discard()
+	return b.digest, b.length, d.publishBlob(b)
 }
 
 func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.Attachment) (string, error) {
 	defer func(rd io.Closer) { _ = rd.Close() }(att.Reader)
 
 	// Store the content first, a slow client must not block other writes.
-	var err error
-	att.Digest, att.Length, err = d.storeBlob(att.Reader)
+	blob, err := d.stageBlob(att.Reader)
 	if err != nil {
 		return "", err
 	}
+	defer blob.discard()
+	att.Digest = blob.digest
+	att.Length = blob.length
 	att.Reader = nil
 	att.Stub = true
 
@@ -148,6 +178,10 @@ func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.A
 		}
 		if doc == nil {
 			return ErrNotFound
+		}
+
+		if err := d.publishBlob(blob); err != nil {
+			return err
 		}
 
 		// Increment ref count for the new blob.
