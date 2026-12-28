@@ -22,13 +22,20 @@ func digestHex(digest string) string {
 	return strings.TrimPrefix(digest, "md5-")
 }
 
+// validDigest reports whether digest has the format that goydb creates.
+func validDigest(digest string) bool {
+	h := digestHex(digest)
+	return len(h) == 2*md5.Size && strings.Trim(h, "0123456789abcdef") == ""
+}
+
 // blobDir returns the two-level directory for a content-addressed blob.
 func (d *Database) blobDir(digest string) string {
 	h := digestHex(digest)
 	return filepath.Join(d.databaseDir, AttachmentDir, h[0:2], h[2:4])
 }
 
-// blobPath returns the full filesystem path for a content-addressed blob.
+// blobPath returns the full filesystem path for a content-addressed blob. The
+// digest has to be valid, see validDigest.
 func (d *Database) blobPath(digest string) string {
 	h := digestHex(digest)
 	return filepath.Join(d.databaseDir, AttachmentDir, h[0:2], h[2:4], h[4:])
@@ -36,6 +43,9 @@ func (d *Database) blobPath(digest string) string {
 
 // AttachmentReader opens the blob file for the given MD5 hex digest.
 func (d *Database) AttachmentReader(digest string) (io.ReadCloser, error) {
+	if !validDigest(digest) {
+		return nil, ErrNotFound
+	}
 	return os.Open(d.blobPath(digest))
 }
 
@@ -150,7 +160,7 @@ func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.A
 		}
 
 		// Decrement ref count for the blob being replaced, if any.
-		if existing, ok := doc.Attachments[att.Filename]; ok && existing.Digest != att.Digest {
+		if existing, ok := doc.Attachments[att.Filename]; ok && existing.Digest != att.Digest && validDigest(existing.Digest) {
 			count, err := decAttRef(tx, existing.Digest)
 			if err != nil {
 				return err
@@ -202,12 +212,14 @@ func (d *Database) DeleteAttachment(ctx context.Context, docID, name, clientRev 
 		}
 
 		// Decrement ref count; record digest for post-commit cleanup if it hits 0.
-		count, err := decAttRef(tx, att.Digest)
-		if err != nil {
-			return err
-		}
-		if count == 0 {
-			blobToRemove = att.Digest
+		if validDigest(att.Digest) {
+			count, err := decAttRef(tx, att.Digest)
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				blobToRemove = att.Digest
+			}
 		}
 
 		delete(doc.Attachments, name)
@@ -295,7 +307,7 @@ func (d *Database) migrateAttachments(ctx context.Context) error {
 				continue
 			}
 			for name, att := range doc.Attachments {
-				if att == nil || att.Digest == "" {
+				if att == nil || !validDigest(att.Digest) {
 					continue
 				}
 				entries = append(entries, attEntry{
