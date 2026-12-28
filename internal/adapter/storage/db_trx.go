@@ -60,7 +60,8 @@ type Transaction struct {
 type writtenDoc struct {
 	// committed is the document before the transaction, nil if there was none.
 	committed *model.Document
-	// current is the winning revision after the last write.
+	// current is the winning revision after the last write, nil if the
+	// document has been purged.
 	current *model.Document
 	// merged is set if the write changed the leaves in a way that rules out
 	// another write in the same transaction.
@@ -120,6 +121,9 @@ func (tx *Transaction) updateIndices(ctx context.Context) error {
 				if err := idx.DocumentDeleted(ctx, tx, w.committed); err != nil {
 					return err
 				}
+			}
+			if w.current == nil {
+				continue
 			}
 			if err := idx.DocumentStored(ctx, tx, w.current); err != nil {
 				return err

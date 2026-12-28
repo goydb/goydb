@@ -102,7 +102,7 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 | POST | `/{db}/_nouveau_cleanup` | **Yes** | No-op; returns `{"ok": true}` |
 | GET | `/{db}/_security` | **Yes** | |
 | PUT | `/{db}/_security` | **Yes** | |
-| POST | `/{db}/_purge` | **Yes** | Accepts purge requests; echoes purged revisions (API-compatible, no tombstone removal) |
+| POST | `/{db}/_purge` | **Yes** | Removes leaf revisions permanently, including attachments no other revision uses; server admins only. As in CouchDB, run `_compact` to also remove the data from the database file. `purge_seq` is not tracked |
 | GET | `/{db}/_purged_infos_limit` | **Yes** | Returns default limit of 1000 |
 | PUT | `/{db}/_purged_infos_limit` | **Yes** | Accepts limit; no-op for embedded server |
 | GET | `/{db}/_revs_limit` | **Yes** | |
