@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"strings"
 
 	"github.com/gorilla/mux"
 	"github.com/goydb/goydb/pkg/model"
@@ -158,39 +157,8 @@ func (s *PartitionFind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	docs, stats, err := db.FindDocs(r.Context(), body)
-	if err != nil {
-		WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// Filter results to only include documents in this partition.
-	prefix := partition + ":"
-	var result []map[string]interface{}
-	for _, doc := range docs {
-		if !strings.HasPrefix(doc.ID, prefix) {
-			continue
-		}
-		d := doc.Data
-		if d == nil {
-			d = make(map[string]interface{})
-		}
-		d["_id"] = doc.ID
-		d["_rev"] = doc.Rev
-		result = append(result, d)
-	}
-	if result == nil {
-		result = make([]map[string]interface{}, 0)
-	}
-
-	resp := map[string]interface{}{
-		"docs": result,
-	}
-	if stats != nil {
-		resp["execution_stats"] = stats
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp) //nolint:errcheck
+	body.IDPrefix = partition + ":"
+	s.respondFind(w, r, db, body)
 }
 
 // PartitionExplain handles POST /{db}/_partition/{partition}/_explain.

@@ -184,7 +184,7 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 | GET | `/{db}/_partition/{partition}` | **Yes** | Returns partition info (doc_count, sizes) |
 | GET | `/{db}/_partition/{partition}/_all_docs` | **Yes** | Lists docs scoped to partition key prefix |
 | GET | `/{db}/_partition/{partition}/_design/{ddoc}/_view/{view}` | **Yes** | Delegates to view handler with partition doc ID bounds |
-| POST | `/{db}/_partition/{partition}/_find` | **Yes** | Mango find filtered to partition |
+| POST | `/{db}/_partition/{partition}/_find` | **Yes** | Mango find scoped to partition; same options as `/{db}/_find` |
 | POST | `/{db}/_partition/{partition}/_explain` | **Yes** | Explain query plan for partition query |
 
 ---

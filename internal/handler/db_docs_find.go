@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goydb/goydb/pkg/model"
+	"github.com/goydb/goydb/pkg/port"
 )
 
 type DBDocsFind struct {
@@ -32,6 +33,11 @@ func (s *DBDocsFind) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.respondFind(w, r, db, find)
+}
+
+// respondFind executes the query and writes the response.
+func (s Base) respondFind(w http.ResponseWriter, r *http.Request, db port.Database, find model.FindQuery) {
 	if find.Limit == 0 {
 		find.Limit = 25
 	}
