@@ -99,40 +99,46 @@ func decAttRef(tx port.EngineWriteTransaction, digest string) (int64, error) {
 // Database attachment operations.
 // ---------------------------------------------------------------------------
 
-func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.Attachment) (string, error) {
-	defer func() { _ = att.Reader.Close() }()
-
-	// 1. Stream content to a temp file, compute MD5 digest.
+// storeBlob writes content to its content-addressed location.
+func (d *Database) storeBlob(content io.Reader) (digest string, length int64, err error) {
 	tmpDir := filepath.Join(d.databaseDir, AttachmentDir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	tmpFile, err := os.CreateTemp(tmpDir, "att-*")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	tmpPath := tmpFile.Name()
-	defer func() { _ = os.Remove(tmpPath) }() // no-op once renamed
+	defer func() { _ = os.Remove(tmpFile.Name()) }() // no-op once renamed
 
 	sum := md5.New()
-	n, err := io.Copy(tmpFile, io.TeeReader(att.Reader, sum))
-	_ = tmpFile.Close()
+	length, err = io.Copy(tmpFile, io.TeeReader(content, sum))
+	if cerr := tmpFile.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	digest = hex.EncodeToString(sum.Sum(nil))
+	if err := os.MkdirAll(d.blobDir(digest), 0755); err != nil {
+		return "", 0, err
+	}
+	return digest, length, os.Rename(tmpFile.Name(), d.blobPath(digest))
+}
+
+func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.Attachment) (string, error) {
+	defer func(rd io.Closer) { _ = rd.Close() }(att.Reader)
+
+	// Store the content first, a slow client must not block other writes.
+	var err error
+	att.Digest, att.Length, err = d.storeBlob(att.Reader)
 	if err != nil {
 		return "", err
 	}
-	att.Digest = hex.EncodeToString(sum.Sum(nil))
-	att.Length = n
+	att.Reader = nil
 	att.Stub = true
 
-	// 2. Move temp file into the content-addressed location (idempotent).
-	if err := os.MkdirAll(d.blobDir(att.Digest), 0755); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpPath, d.blobPath(att.Digest)); err != nil {
-		return "", err
-	}
-
-	// 3. Update ref counts and document in a single bbolt transaction.
+	// Update ref counts and document in a single transaction.
 	var oldDigestToClean string
 	var rev string
 	err = d.Transaction(ctx, func(tx port.DatabaseTx) error {
@@ -176,7 +182,7 @@ func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.A
 		return "", err
 	}
 
-	// 4. Post-commit: remove the old blob if its ref count hit 0.
+	// Post-commit: remove the old blob if its ref count hit 0.
 	if oldDigestToClean != "" {
 		_ = os.Remove(d.blobPath(oldDigestToClean))
 	}
