@@ -37,13 +37,20 @@ func (d *Database) FindDocs(ctx context.Context, query model.FindQuery) ([]*mode
 			return nil
 		}
 
+		startKey := query.IDPrefix
 		if !hasSort {
 			if query.Limit != 0 {
 				i.SetLimit(int(query.Limit))
 			}
 			if query.Bookmark != "" {
-				i.SetStartKey([]byte(query.Bookmark + "\x00")) // resume after the bookmark
+				startKey = max(startKey, query.Bookmark+"\x00") // resume after the bookmark
 			}
+		}
+		if startKey != "" {
+			i.SetStartKey([]byte(startKey))
+		}
+		if query.IDPrefix != "" {
+			i.SetEndKey(append([]byte(query.IDPrefix), 0xff)) // not part of valid UTF-8
 		}
 
 		skip := query.Skip
@@ -179,6 +186,9 @@ func (d *Database) findDocsViaIndex(
 
 	var docs []*model.Document
 	for _, id := range ids {
+		if !strings.HasPrefix(id, query.IDPrefix) {
+			continue
+		}
 		if query.Bookmark != "" && id <= query.Bookmark {
 			continue // ids are sorted, already returned by a previous page
 		}

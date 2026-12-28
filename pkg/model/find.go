@@ -53,6 +53,9 @@ type FindQuery struct {
 	// of results. If any part of the selector query changes between
 	// requests, the results are undefined.
 	Bookmark string `json:"bookmark"`
+	// IDPrefix restricts the query to documents whose ID starts with it, for
+	// example the ones of a partition. Not part of the request.
+	IDPrefix string `json:"-"`
 	// Include execution statistics in the query response.
 	ExecutionStats bool `json:"execution_stats"`
 	// UseIndex instructs the query planner to use a specific index.
