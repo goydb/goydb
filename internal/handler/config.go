@@ -3,6 +3,8 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/goydb/goydb/pkg/model"
 )
 
 // ConfigAll handles GET /_config — returns all sections.
@@ -63,7 +65,21 @@ func (s *ConfigKeyPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	old := s.Config.Set(pathVar(r, "section"), pathVar(r, "key"), value)
+	section := pathVar(r, "section")
+	if section == adminsSection && !model.IsHashedAdminPassword(value) {
+		if value == "" {
+			WriteError(w, http.StatusBadRequest, "admin password must not be empty")
+			return
+		}
+		hash, err := model.HashAdminPassword(value)
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		value = hash
+	}
+
+	old := s.Config.Set(section, pathVar(r, "key"), value)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(old) // nolint: errcheck
 }

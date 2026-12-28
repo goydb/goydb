@@ -26,6 +26,19 @@ func (a Authenticator) Authenticate(ctx context.Context, username, password stri
 	return sb
 }
 
+// isServerAdminName reports whether a server admin with the name exists, either
+// configured on startup or in the admins config section.
+func (b Base) isServerAdminName(name string) bool {
+	if b.Admins.Has(name) {
+		return true
+	}
+	if b.Config == nil {
+		return false
+	}
+	_, ok := b.Config.Get(adminsSection, name)
+	return ok
+}
+
 // AuthenticateWithUser is like Authenticate but also returns the *model.User
 // when authenticated via the _users database. Returns nil user for server
 // admins (they have no user document).
@@ -33,6 +46,11 @@ func (a Authenticator) AuthenticateWithUser(ctx context.Context, username, passw
 	admin := a.Admins.Authenticate(username, password)
 	if admin != nil {
 		return admin, nil
+	}
+	if a.Config != nil {
+		if hash, ok := a.Config.Get(adminsSection, username); ok && model.VerifyAdminPassword(hash, password) {
+			return &model.AdminUser{Username: username}, nil
+		}
 	}
 
 	db, err := a.Storage.Database(ctx, usersDBName)
