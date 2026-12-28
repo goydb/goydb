@@ -93,6 +93,9 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 		if searchIndexFactory == nil {
 			return fmt.Errorf("search index support not compiled in (build with default tags to enable)")
 		}
+		if !filepath.IsLocal(ddfn.String() + indexExt) {
+			return fmt.Errorf("invalid search index name %q", ddfn.String())
+		}
 		disu = searchIndexFactory(ddfn, d.viewEngines, d.searchIndexPath(ddfn.String()), d.logger.With("index", ddfn.String()))
 	case model.MangoFn:
 		disu = index.NewMangoIndex(ddfn, d.logger.With("index", ddfn.String()))
