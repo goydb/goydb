@@ -77,12 +77,26 @@ func parseDocKeyRange(q *port.AllDocsQuery, opts url.Values) {
 	}
 }
 
+// noLimit is the default limit of views, 0 is a valid limit.
+const noLimit = -1
+
+// paginate returns the rows selected by skip and limit.
+func paginate[T any](rows []T, skip, limit int64) []T {
+	if skip > 0 {
+		rows = rows[min(skip, int64(len(rows))):]
+	}
+	if limit >= 0 && limit < int64(len(rows)) {
+		rows = rows[:limit]
+	}
+	return rows
+}
+
 // parseViewQueryOptions parses all view query parameters from URL values
 // into the AllDocsQuery struct. This includes pagination, key ranges
 // (CBOR-encoded), reduce/group options, and doc ID filters.
 func parseViewQueryOptions(q *port.AllDocsQuery, opts url.Values) {
 	q.Skip = intOption("skip", 0, opts)
-	q.Limit = intOption("limit", 100, opts)
+	q.Limit = intOption("limit", noLimit, opts)
 	q.IncludeDocs = boolOption("include_docs", false, opts)
 	q.ViewGroup = stringOption("group", "", opts)
 	q.ViewGroupLevel = int(intOption("group_level", 0, opts))

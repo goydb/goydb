@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,6 +137,13 @@ func TestSessionPost_UserWithTOTP_ValidToken(t *testing.T) {
 	defer resp.Body.Close() //nolint:errcheck
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	// The password alone must not be sufficient using basic auth.
+	basic := DefaultAuthHandler{Base: Base{Storage: s, Logger: logger.NewNoLog()}}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.SetBasicAuth("totpuser", "totppass")
+	_, ok := basic.Authenticate(req)
+	assert.False(t, ok)
 }
 
 func TestSessionPost_UserWithTOTP_MissingToken(t *testing.T) {

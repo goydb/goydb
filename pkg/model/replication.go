@@ -18,17 +18,17 @@ const (
 
 // ReplicationDoc represents a document in the _replicator database
 type ReplicationDoc struct {
-	ID           string
-	Rev          string
-	Source       string
-	Target       string
+	ID            string
+	Rev           string
+	Source        string
+	Target        string
 	SourceHeaders map[string]string // Custom headers for source endpoint
 	TargetHeaders map[string]string // Custom headers for target endpoint
-	Continuous   bool
-	CreateTarget bool
-	DocIDs       []string
-	Filter       string
-	Selector     map[string]interface{}
+	Continuous    bool
+	CreateTarget  bool
+	DocIDs        []string
+	Filter        string
+	Selector      map[string]interface{}
 
 	// State fields (written back to the doc)
 	ReplicationState       ReplicationState
@@ -98,11 +98,8 @@ func ParseReplicationDoc(doc *Document) (*ReplicationDoc, error) {
 	stateReason, _ := doc.Data["_replication_state_reason"].(string)
 
 	// Parse retry metadata
-	var consecutiveFails int
+	consecutiveFails := ReplicationConsecutiveFails(doc)
 	var lastRetryTime time.Time
-	if fails, ok := doc.Data["_replication_consecutive_fails"].(float64); ok {
-		consecutiveFails = int(fails)
-	}
 	if retryTime, ok := doc.Data["_replication_last_retry"].(string); ok {
 		t, err := time.Parse(time.RFC3339, retryTime)
 		if err == nil {
@@ -129,6 +126,23 @@ func ParseReplicationDoc(doc *Document) (*ReplicationDoc, error) {
 	}, nil
 }
 
+// ReplicationConsecutiveFails returns the number of consecutive failures stored
+// in a _replicator document. Depending on whether the document was decoded from
+// JSON or loaded from the storage, the number has a different type.
+func ReplicationConsecutiveFails(doc *Document) int {
+	switch v := doc.Data["_replication_consecutive_fails"].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	}
+	return 0
+}
+
 // ReplicationCheckpoint stores replication progress
 type ReplicationCheckpoint struct {
 	ReplicationIDVersion int                         `json:"replication_id_version"`
@@ -139,16 +153,16 @@ type ReplicationCheckpoint struct {
 
 // ReplicationCheckpointHist is a history entry in a checkpoint
 type ReplicationCheckpointHist struct {
-	SessionID       string `json:"session_id"`
-	SourceLastSeq   string `json:"source_last_seq"`
-	DocsRead        int    `json:"docs_read"`
-	DocsWritten     int    `json:"docs_written"`
-	DocWriteFailures int   `json:"doc_write_failures"`
-	MissingFound    int    `json:"missing_found"`
-	MissingChecked  int    `json:"missing_checked"`
-	StartLastSeq    string `json:"start_last_seq"`
-	EndLastSeq      string `json:"end_last_seq"`
-	RecordedSeq     string `json:"recorded_seq"`
-	StartTime       string `json:"start_time"`
-	EndTime         string `json:"end_time"`
+	SessionID        string `json:"session_id"`
+	SourceLastSeq    string `json:"source_last_seq"`
+	DocsRead         int    `json:"docs_read"`
+	DocsWritten      int    `json:"docs_written"`
+	DocWriteFailures int    `json:"doc_write_failures"`
+	MissingFound     int    `json:"missing_found"`
+	MissingChecked   int    `json:"missing_checked"`
+	StartLastSeq     string `json:"start_last_seq"`
+	EndLastSeq       string `json:"end_last_seq"`
+	RecordedSeq      string `json:"recorded_seq"`
+	StartTime        string `json:"start_time"`
+	EndTime          string `json:"end_time"`
 }

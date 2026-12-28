@@ -26,7 +26,8 @@ func (s *DBDocAttachmentPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, ok := (Authenticator{Base: s.Base}.DB(w, r, db)); !ok {
+	session, ok := Authenticator{Base: s.Base}.DB(w, r, db)
+	if !ok {
 		return
 	}
 
@@ -40,6 +41,10 @@ func (s *DBDocAttachmentPut) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rev := revFromRequest(r)
 	batch := r.URL.Query().Get("batch") == "ok"
+
+	if writeValidationError(w, validateAttachmentUpdate(ctx, db, s.Logger, docID, session)) {
+		return
+	}
 
 	// Fast path: check Content-Length header against max_attachment_size.
 	if r.ContentLength > 0 {

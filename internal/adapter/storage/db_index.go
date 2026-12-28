@@ -57,7 +57,7 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 	ddfn := vf.DesignDocFn()
 	indexName := ddfn.String()
 
-	idx, ok := d.indices[indexName]
+	idx, ok := d.Indices()[indexName]
 	if ok {
 		// index already exists, check if update is required
 		// check if already view index, update source,
@@ -93,6 +93,9 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 		if searchIndexFactory == nil {
 			return fmt.Errorf("search index support not compiled in (build with default tags to enable)")
 		}
+		if !filepath.IsLocal(ddfn.String() + indexExt) {
+			return fmt.Errorf("invalid search index name %q", ddfn.String())
+		}
 		disu = searchIndexFactory(ddfn, d.viewEngines, d.searchIndexPath(ddfn.String()), d.logger.With("index", ddfn.String()))
 	case model.MangoFn:
 		disu = index.NewMangoIndex(ddfn, d.logger.With("index", ddfn.String()))
@@ -100,14 +103,15 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 		return fmt.Errorf("invalid view function type %q for function %q", vf.Type, ddfn.String())
 	}
 
-	// create new index
-	err = disu.Ensure(ctx, tx)
+	// Compile the source first. A search index that has been created but isn't
+	// registered below would keep its files locked.
+	err = disu.UpdateSource(ctx, doc, vf)
 	if err != nil {
 		return err
 	}
 
-	// compile the source
-	err = disu.UpdateSource(ctx, doc, vf)
+	// create new index
+	err = disu.Ensure(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -121,7 +125,7 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 	}
 
 	// add new index
-	d.indices[indexName] = disu
+	d.setIndex(indexName, disu)
 
 	return nil
 }
@@ -146,7 +150,7 @@ func (d *Database) UpdateAllDocuments(ctx context.Context, tx port.EngineWriteTr
 }
 
 func (d *Database) SearchDocuments(ctx context.Context, ddfn *model.DesignDocFn, sq *port.SearchQuery) (*port.SearchResult, error) {
-	idx, ok := d.indices[ddfn.String()]
+	idx, ok := d.Indices()[ddfn.String()]
 	if !ok {
 		return nil, ErrNotFound
 	}

@@ -28,7 +28,24 @@ func (d *Database) AddListener(ctx context.Context, cl port.ChangeListener) erro
 		ctx: ctx,
 		cl:  cl,
 	})
+	// Don't keep it until the next document update, which may never happen.
+	context.AfterFunc(ctx, func() { d.listener.Delete(key) })
 	return nil
+}
+
+// subscribe returns a channel that receives a value after documents changed.
+// Changes that happen while a value is pending are coalesced. To not miss a
+// change, subscribe before reading the current state.
+func (d *Database) subscribe(ctx context.Context) (<-chan struct{}, error) {
+	ch := make(chan struct{}, 1)
+	err := d.AddListener(ctx, port.ChangeListenerFunc(func(ctx context.Context, _ *model.Document) error {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
+	}))
+	return ch, err
 }
 
 // NotifyDocumentUpdate notifies about the change of the passed document

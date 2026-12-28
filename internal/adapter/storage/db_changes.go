@@ -8,115 +8,97 @@ import (
 
 	"github.com/goydb/goydb/internal/adapter/index"
 	"github.com/goydb/goydb/pkg/model"
-	"github.com/goydb/goydb/pkg/port"
 )
 
+// Changes returns the documents changed after options.Since and the number of
+// changes that remain after them. For since=now and the longpoll feed it waits
+// until there is a change, options.Timeout elapsed or ctx is done.
 func (d *Database) Changes(ctx context.Context, options *model.ChangesOptions) ([]*model.Document, int, error) {
+	wait := options.SinceNow() || (options.Feed == "longpoll" && options.Limit != 0)
+	if !wait {
+		return d.readChanges(ctx, options)
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	changed, err := d.subscribe(subCtx)
+	if err != nil {
+		return nil, 0, err
+	}
+	timeout := time.NewTimer(options.Timeout)
+	defer timeout.Stop()
+
+	if options.SinceNow() {
+		// Resume exactly after whatever exists at this moment.
+		options.Since, err = d.latestChangeSeq()
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+
+	for {
+		docs, pending, err := d.readChanges(ctx, options)
+		if err != nil || len(docs) > 0 {
+			return docs, pending, err
+		}
+		// A wake-up doesn't imply a change after since: notifications are
+		// asynchronous and may belong to an earlier write.
+		select {
+		case <-changed:
+		case <-timeout.C:
+			return nil, 0, nil
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+}
+
+// readChanges reads the changes that are currently available.
+func (d *Database) readChanges(ctx context.Context, options *model.ChangesOptions) ([]*model.Document, int, error) {
 	var pending int
 	var docs []*model.Document
-	wait := false
 
-start:
-	if options.SinceNow() || wait { // wait for new database changes
-		// Snapshot the current high-water mark *before* waiting, so once
-		// woken we can resume exactly after whatever existed at this
-		// moment. We can't derive this from whichever document happens to
-		// trigger the wake-up listener below: the *model.Document passed to
-		// NotifyDocumentUpdate is the caller's original write-path object,
-		// which never has LocalSeq populated (that's only set when a
-		// document is read back out through the changes index) -- so
-		// doc.LocalSeq is always 0 there, not the document's real sequence.
-		sinceSnapshot, err := d.latestChangeSeq()
-		if err != nil {
-			return nil, 0, err
-		}
-
-		wait := make(chan struct{}, 1) // buffered: both timer and listener may send; no close to avoid send-on-closed panic
-		t := time.AfterFunc(options.Timeout, func() { wait <- struct{}{} })
-		err = d.AddListener(ctx, port.ChangeListenerFunc(func(ctx context.Context, doc *model.Document) error {
-			wait <- struct{}{}
-			return context.Canceled // only wait for the next document
-		}))
-		if err != nil {
-			return nil, 0, err
-		}
-		<-wait
-		t.Stop()
-		options.Since = sinceSnapshot
+	since, _ := strconv.ParseUint(options.Since, 10, 64)
+	limit := options.Limit
+	if limit == 0 {
+		limit = 1000 // default
 	}
 
 	err := d.rawTx(func(tx *Transaction) error {
-		// Get the changes index bucket
 		cursor := tx.Cursor([]byte(index.ChangesIndexName))
 		if cursor == nil {
 			return nil
 		}
 
-		// Determine start position
 		var k, v []byte
-		if options.SinceNow() || options.Since == "" || options.Since == "0" {
-			k, v = cursor.First()
+		next := cursor.Next
+		if options.Descending {
+			k, v = cursor.Last()
+			next = cursor.Prev
 		} else {
-			// Parse since as uint64 and seek to it
-			since, _ := strconv.ParseUint(options.Since, 10, 64)
+			// Seek lands on the first key >= since+1. The entry of since
+			// itself may not exist anymore if the document was updated.
 			sinceKey := make([]byte, 8)
-			binary.BigEndian.PutUint64(sinceKey, since)
+			binary.BigEndian.PutUint64(sinceKey, since+1)
 			k, v = cursor.Seek(sinceKey)
-			// Seek lands on the first key >= sinceKey, not necessarily an
-			// exact match -- the entry at exactly `since` only still exists
-			// if that document hasn't been updated again since the
-			// checkpoint was taken (an update removes the old changes-index
-			// entry and inserts a new one at a fresh sequence, see
-			// internal/adapter/storage/db_trx.go's PutDocument and
-			// internal/adapter/index/db_index_changes.go's DocumentDeleted).
-			// Only advance past the landed-on key when it's that exact
-			// match; otherwise Seek already landed on the first real change
-			// after `since`, and advancing again would silently drop it.
-			if k != nil && binary.BigEndian.Uint64(k) == since {
-				k, v = cursor.Next()
-			}
 		}
 
-		// Iterate through changes
-		count := 0
-		limit := options.Limit
-		if limit == 0 {
-			limit = 1000 // default
-		}
-
-		for k != nil && count < limit {
-			// Extract document ID from value
-			docID := string(v)
-
-			// Look up the full document
-			doc, err := tx.GetDocument(ctx, docID)
-			if err != nil || doc == nil {
-				// Skip documents that can't be found
-				k, v = cursor.Next()
+		for ; k != nil && binary.BigEndian.Uint64(k) > since; k, v = next() {
+			if len(docs) >= limit {
+				pending++
 				continue
 			}
-
+			doc, err := tx.GetDocument(ctx, string(v))
+			if err != nil || doc == nil {
+				continue // skip documents that can't be found
+			}
 			docs = append(docs, doc)
-			count++
-			k, v = cursor.Next()
 		}
-
-		// Count remaining changes
-		for k != nil {
-			pending++
-			k, _ = cursor.Next()
-		}
-
 		return nil
 	})
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(docs) == 0 && options.Limit != 0 && !wait && options.Feed == "longpoll" {
-		wait = true
-		goto start
-	}
-
 	return docs, pending, nil
 }
 
@@ -160,6 +142,15 @@ func (d *Database) WaitForChange(ctx context.Context, since string) (string, err
 		since = "0"
 	}
 
+	// Subscribe first, otherwise a change between the check and the
+	// subscription would be missed.
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	changed, err := d.subscribe(subCtx)
+	if err != nil {
+		return "", err
+	}
+
 	for {
 		latest, err := d.latestChangeSeq()
 		if err != nil {
@@ -169,32 +160,10 @@ func (d *Database) WaitForChange(ctx context.Context, since string) (string, err
 			return latest, nil
 		}
 
-		wait := make(chan struct{}, 1)
-		err = d.AddListener(ctx, port.ChangeListenerFunc(func(ctx context.Context, doc *model.Document) error {
-			select {
-			case wait <- struct{}{}:
-			default:
-			}
-			return context.Canceled // one-shot
-		}))
-		if err != nil {
-			return "", err
-		}
-
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-wait:
+		case <-changed:
 		}
-
-		// Recheck rather than trusting the single waking document: multiple
-		// changes can coalesce between the wakeup and this point. The wake
-		// itself can also be spurious: NotifyDocumentUpdate dispatches to
-		// listeners from an asynchronous goroutine with no ordering
-		// guarantee against AddListener, so an *earlier* write's
-		// notification can still be in flight and land on this freshly
-		// registered listener. If the recheck shows nothing past `since`
-		// yet, loop and wait again instead of returning a stale sequence --
-		// mirroring Database.Changes' longpoll retry for the same race.
 	}
 }

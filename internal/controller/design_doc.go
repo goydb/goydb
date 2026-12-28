@@ -14,8 +14,8 @@ type DesignDoc struct {
 }
 
 func (v DesignDoc) Rebuild(ctx context.Context, task *model.Task, idx port.DocumentIndex) error {
-	j := 0
-	batchSize := 1000
+	const batchSize = 1000
+	var startKey []byte
 	for {
 		var docs []*model.Document
 		err := v.DB.Iterator(ctx, nil, func(i port.Iterator) error {
@@ -27,7 +27,9 @@ func (v DesignDoc) Rebuild(ctx context.Context, task *model.Task, idx port.Docum
 				task.ProcessingTotal = total
 			}
 
-			i.SetSkip(j * batchSize)
+			if startKey != nil {
+				i.SetStartKey(startKey)
+			}
 			i.SetLimit(batchSize)
 			i.SetSkipDesignDoc(true)
 			i.SetSkipLocalDoc(true)
@@ -47,7 +49,19 @@ func (v DesignDoc) Rebuild(ctx context.Context, task *model.Task, idx port.Docum
 		}
 
 		err = v.DB.Transaction(ctx, func(tx port.DatabaseTx) error {
-			return idx.UpdateStored(ctx, tx, docs)
+			// Documents that were changed since they have been read are already
+			// indexed by that change, don't replace it with outdated data.
+			current := docs[:0:0]
+			for _, doc := range docs {
+				stored, err := tx.GetDocument(ctx, doc.ID)
+				if err != nil {
+					return err
+				}
+				if stored != nil && stored.Rev == doc.Rev {
+					current = append(current, doc)
+				}
+			}
+			return idx.UpdateStored(ctx, tx, current)
 		})
 		if err != nil {
 			return err
@@ -61,7 +75,7 @@ func (v DesignDoc) Rebuild(ctx context.Context, task *model.Task, idx port.Docum
 			}
 		}
 
-		j++
+		startKey = []byte(docs[len(docs)-1].ID + "\x00")
 		if len(docs) < batchSize {
 			break
 		}

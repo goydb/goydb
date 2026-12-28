@@ -38,10 +38,19 @@ func validateDocUpdate(ctx context.Context, db port.Database, logger port.Logger
 	newDoc, oldDoc *model.Document,
 	session *model.Session, config *ConfigStore, isReplication bool) error {
 
+	if err := checkDesignDocWrite(ctx, db, newDoc.ID, session); err != nil {
+		return err
+	}
+
 	// When replicating, check the global config flag.
 	globalEnabled := false
 	if isReplication && config != nil {
 		globalEnabled = configBool(config, "couchdb", "validate_on_replication", false)
+	}
+	// new_edits=false must not allow users to skip the checks that prevent
+	// them from granting themselves roles.
+	if isReplication && db.Name() == usersDBName && !session.IsServerAdmin() {
+		globalEnabled = true
 	}
 
 	docs, _, err := db.AllDesignDocs(ctx)
@@ -87,6 +96,33 @@ func validateDocUpdate(ctx context.Context, db port.Database, logger port.Logger
 	}
 
 	return nil
+}
+
+// liveDocument returns the current document, or nil if it doesn't exist or is
+// deleted.
+func liveDocument(ctx context.Context, db port.Database, docID string) (*model.Document, error) {
+	doc, err := db.GetDocument(ctx, docID)
+	if err != nil || doc == nil || doc.Deleted {
+		return nil, err
+	}
+	return doc, nil
+}
+
+// validateAttachmentUpdate runs the validation functions for a change of the
+// document's attachments, which creates a new revision with the same body.
+func validateAttachmentUpdate(ctx context.Context, db port.Database, logger port.Logger,
+	docID string, session *model.Session) error {
+	if isLocalDoc(docID) {
+		return nil
+	}
+	if err := checkDesignDocWrite(ctx, db, docID, session); err != nil {
+		return err
+	}
+	doc, err := liveDocument(ctx, db, docID)
+	if err != nil || doc == nil {
+		return err // a missing document is reported by the update itself
+	}
+	return ValidateDocUpdate(ctx, db, logger, doc, doc, session)
 }
 
 // ddocBool reads a boolean field from a design document's Data map.

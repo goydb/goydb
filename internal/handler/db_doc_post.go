@@ -41,7 +41,12 @@ func (s *DBDocPost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var doc map[string]interface{}
 	if err := json.Unmarshal(bodyBytes, &doc); err != nil {
-		doc = make(map[string]interface{})
+		WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if doc == nil {
+		WriteError(w, http.StatusBadRequest, "Document must be a JSON object")
+		return
 	}
 
 	if CheckMaxDocsPerDB(w, s.Config, r.Context(), db, 1) {
@@ -52,13 +57,16 @@ func (s *DBDocPost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		WriteError(w, http.StatusInternalServerError, err.Error())
-		return
+	docID, _ := doc["_id"].(string)
+	if docID == "" {
+		b := make([]byte, 16)
+		if _, err := rand.Read(b); err != nil {
+			WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		docID = hex.EncodeToString(b)
+		doc["_id"] = docID
 	}
-	docID := hex.EncodeToString(b)
-	doc["_id"] = docID
 
 	mdoc := &model.Document{
 		ID:   docID,
@@ -71,9 +79,14 @@ func (s *DBDocPost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Run validate_doc_update (POST is always a new document).
-	if err := ValidateDocUpdate(r.Context(), db, s.Logger, mdoc, nil, session); err != nil {
-		if writeValidationError(w, err) {
+	// Run validate_doc_update for non-local docs.
+	if !isLocalDoc(docID) {
+		oldDoc, err := liveDocument(r.Context(), db, docID)
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if writeValidationError(w, ValidateDocUpdate(r.Context(), db, s.Logger, mdoc, oldDoc, session)) {
 			return
 		}
 	}

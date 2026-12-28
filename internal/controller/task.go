@@ -41,12 +41,18 @@ func (c Task) ProcessAllTasks(ctx context.Context) error {
 	for _, dbName := range dbs {
 		db, err := c.Storage.Database(ctx, dbName)
 		if err != nil {
-			return err
+			// Deleted in the meantime or broken, that must not keep the
+			// remaining databases from being processed.
+			c.Logger.Debugf(ctx, "skipping tasks of unavailable database", "database", dbName, "error", err)
+			continue
 		}
 
 		err = c.ProcessTasksForDatabase(ctx, db)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
-			return err
+			c.Logger.Warnf(ctx, "failed processing tasks", "database", dbName, "error", err)
 		}
 	}
 

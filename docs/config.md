@@ -20,7 +20,7 @@ These settings are only read at startup. They control paths, the listen address,
 | `GOYDB_PUBLIC` | `-public` | `./public` | Directory for static files served by the built-in file server |
 | `GOYDB_ENABLE_PUBLIC` | — | `true` | Enable/disable serving the public directory |
 | `GOYDB_LISTEN` | `-addr` | `:7070` | Address and port to listen on (overridden by `httpd/bind_address` + `httpd/port` from the config store) |
-| `GOYDB_SECRET` | `-cookie-secret` | *(built-in default)* | Hex-encoded cookie signing secret (generate with `openssl rand -hex 32`) |
+| `GOYDB_SECRET` | `-cookie-secret` | *(random per start)* | Hex-encoded cookie signing secret (generate with `openssl rand -hex 32`). When unset, a random secret is generated on every start, which invalidates existing sessions |
 | `GOYDB_ADMINS` | `-admins` | `admin:secret` | Comma-separated `user:password` pairs for server admin accounts |
 
 Example:
@@ -265,7 +265,7 @@ curl -X PUT http://admin:secret@localhost:7070/_config/log/file \
 
 Runtime admin accounts stored in the config store. These are in addition to the admins configured via `GOYDB_ADMINS` / `-admins` at startup.
 
-Admin accounts added through the config API are persisted in `_config.json`:
+Admin accounts added through the config API are persisted in `_config.json`. The password is hashed like in CouchDB (`-pbkdf2-<key>,<salt>,<iterations>`); an already hashed value is stored as it is. Plaintext passwords in the file are hashed on startup. Changes take effect immediately, and removing an admin also ends their sessions.
 
 ```bash
 # Add an admin
@@ -324,6 +324,8 @@ User document setup:
 ```
 
 The `key` is a Base32-encoded shared secret. TOTP uses RFC 6238 (HMAC-SHA1, 30-second steps, 6 digits) with a +/-1 step window for clock drift.
+
+Users with a TOTP key can't use HTTP Basic authentication, since it can't carry a token. They have to log in via `POST /_session`.
 
 Login with TOTP:
 

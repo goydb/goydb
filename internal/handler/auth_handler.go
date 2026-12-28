@@ -91,6 +91,11 @@ func (h *CookieAuthHandler) Authenticate(r *http.Request) (*model.Session, bool)
 	if !s.Authenticated() {
 		return nil, false
 	}
+	// The roles are part of the cookie, so make sure that admins that have been
+	// removed in the meantime lose their access.
+	if s.IsServerAdmin() && !h.Base.isServerAdminName(s.Name) {
+		return nil, false
+	}
 	return &s, true
 }
 
@@ -106,9 +111,14 @@ func (h *DefaultAuthHandler) Authenticate(r *http.Request) (*model.Session, bool
 	if !ok {
 		return nil, false
 	}
-	user := Authenticator{Base: h.Base}.Authenticate(r.Context(), username, password)
-	if user == nil {
+	sb, user := Authenticator{Base: h.Base}.AuthenticateWithUser(r.Context(), username, password)
+	if sb == nil {
 		return nil, false
 	}
-	return user.Session(), true
+	// Basic auth can't carry a TOTP token. Users with a second factor have to
+	// log in using POST /_session, otherwise the password alone would do.
+	if user != nil && checkTOTP(user, "") != nil {
+		return nil, false
+	}
+	return sb.Session(), true
 }

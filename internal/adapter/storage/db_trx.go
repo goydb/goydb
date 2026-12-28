@@ -10,9 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/goydb/goydb/internal/adapter/index"
@@ -26,6 +27,9 @@ var ErrConflict = fmt.Errorf("rev doesn't match for update: %w", port.ErrConflic
 var ErrUnknownDatabase = errors.New("unknown database")
 var ErrUnknownEngine = errors.New("unknown storage engine")
 var ErrDatabaseUnavailable = errors.New("database unavailable")
+var ErrDatabaseExists = errors.New("database already exists")
+var ErrInvalidDatabaseName = errors.New("invalid database name")
+var ErrMissingRev = errors.New("replicated document has no valid _rev")
 
 type Transaction struct {
 	Database   *Database
@@ -39,6 +43,114 @@ type Transaction struct {
 	// *Database.PutDocument/PutDocumentForReplication/DeleteDocument
 	// convenience methods -- notifies registered change listeners.
 	notifications []*model.Document
+
+	// written tracks the documents written by this transaction. The engines
+	// don't make pending writes visible to reads, so without it a second write
+	// of a document would be based on outdated state.
+	written map[string]*writtenDoc
+	// writtenIDs contains the keys of written in the order of the first write
+	writtenIDs []string
+
+	// attRefs contains the pending attachment reference counts, for the same
+	// reason: several attachments may share a digest.
+	attRefs map[string]int64
+}
+
+// writtenDoc describes the changes of a transaction to one document.
+type writtenDoc struct {
+	// committed is the document before the transaction, nil if there was none.
+	committed *model.Document
+	// current is the winning revision after the last write, nil if the
+	// document has been purged.
+	current *model.Document
+	// merged is set if the write changed the leaves in a way that rules out
+	// another write in the same transaction.
+	merged bool
+	// reindex is set if the indices have to be updated.
+	reindex bool
+}
+
+// markWritten records that current replaces previous, which is the result of
+// currentDocument.
+func (tx *Transaction) markWritten(previous, current *model.Document) *writtenDoc {
+	w, ok := tx.written[current.ID]
+	if !ok {
+		w = &writtenDoc{committed: previous}
+		if tx.written == nil {
+			tx.written = make(map[string]*writtenDoc)
+		}
+		tx.written[current.ID] = w
+		tx.writtenIDs = append(tx.writtenIDs, current.ID)
+	}
+	// Copy, since the caller may modify the document for the next write.
+	c := *current
+	c.Data = maps.Clone(current.Data)
+	if c.Data == nil {
+		c.Data = make(map[string]interface{})
+	}
+	c.Data["_id"] = c.ID
+	c.Data["_rev"] = c.Rev
+	w.current = &c
+	return w
+}
+
+// currentDocument is like GetDocument but includes the writes of this
+// transaction. It fails with ErrAlreadyWritten if the document can't be written
+// again.
+func (tx *Transaction) currentDocument(ctx context.Context, docID string) (*model.Document, error) {
+	if w, ok := tx.written[docID]; ok {
+		if w.merged {
+			return nil, port.ErrAlreadyWritten
+		}
+		return w.current, nil
+	}
+	return tx.GetDocument(ctx, docID)
+}
+
+// updateIndices applies the changes of the transaction to the indices. This is
+// done once per document at the end: indices look up the entries to replace in
+// the committed state, so entries of intermediate revisions would remain.
+func (tx *Transaction) updateIndices(ctx context.Context) error {
+	for _, docID := range tx.writtenIDs {
+		w := tx.written[docID]
+		if !w.reindex {
+			continue
+		}
+		for _, idx := range tx.Database.Indices() {
+			if w.committed != nil {
+				if err := idx.DocumentDeleted(ctx, tx, w.committed); err != nil {
+					return err
+				}
+			}
+			if w.current == nil {
+				continue
+			}
+			if err := idx.DocumentStored(ctx, tx, w.current); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// addAttRef increments the reference count for digest by 1, taking previous
+// increments of this transaction into account.
+func (tx *Transaction) addAttRef(digest string) error {
+	key := digestHex(digest)
+	count, ok := tx.attRefs[key]
+	if !ok {
+		var err error
+		count, err = readAttRef(tx, key)
+		if err != nil {
+			return err
+		}
+	}
+	if tx.attRefs == nil {
+		tx.attRefs = make(map[string]int64)
+	}
+	tx.attRefs[key] = count + 1
+	tx.Put(model.AttRefsBucket, []byte(key), encodeRef(count+1))
+	return nil
 }
 
 // trackNotify records doc to be announced via NotifyDocumentUpdate after the
@@ -117,6 +229,46 @@ func (tx *Transaction) leafRevs(docID string) []string {
 	return revs
 }
 
+// leaves returns the committed leaf revisions of docID and whether they are
+// deleted.
+func (tx *Transaction) leaves(docID string) (map[string]bool, error) {
+	prefix := append([]byte(docID), 0)
+	cursor := tx.Cursor(model.DocLeavesBucket)
+	leaves := make(map[string]bool)
+	for k, v := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+		var leaf struct {
+			Deleted bool `bson:"deleted"`
+		}
+		if err := bson.Unmarshal(v, &leaf); err != nil {
+			return nil, err
+		}
+		leaves[string(k[len(prefix):])] = leaf.Deleted
+	}
+	return leaves, nil
+}
+
+// winnerAfterDelete returns the document that wins once oldDoc is replaced by
+// the given tombstone: a remaining conflicting revision or the tombstone.
+func (tx *Transaction) winnerAfterDelete(oldDoc, tombstone *model.Document) (*model.Document, error) {
+	leaves, err := tx.leaves(tombstone.ID)
+	if err != nil {
+		return nil, err
+	}
+	if oldDoc != nil {
+		delete(leaves, oldDoc.Rev)
+	}
+	if w, ok := tx.written[tombstone.ID]; ok && w.committed != nil {
+		delete(leaves, w.committed.Rev) // replaced earlier in this transaction
+	}
+	leaves[tombstone.Rev] = true
+
+	winner := model.WinningLeaf(leaves)
+	if winner == tombstone.Rev {
+		return tombstone, nil
+	}
+	return tx.getLeaf(tombstone.ID, winner)
+}
+
 // getLeaf deserialises a single leaf from the doc_leaves bucket.
 func (tx *Transaction) getLeaf(docID, rev string) (*model.Document, error) {
 	data, err := tx.Get(model.DocLeavesBucket, leafKey(docID, rev))
@@ -138,18 +290,28 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 	}()
 
 	// verify that the transaction is valid for update
-	oldDoc, err := tx.GetDocument(ctx, doc.ID)
+	oldDoc, err := tx.currentDocument(ctx, doc.ID)
+	if errors.Is(err, port.ErrAlreadyWritten) {
+		return "", ErrConflict
+	}
+	if err != nil {
+		return "", err
+	}
 	// CouchDB (couch_db:prep_and_validate_update) accepts a write that carries
 	// no revision when the stored document is a tombstone: the new edit extends
 	// the deleted leaf instead of conflicting. A write that does carry a
 	// revision must still match.
 	_, hasRev := doc.Revision()
 	var recreateDeleted bool
-	if err == nil && oldDoc != nil { // find if there is already a document
+	if oldDoc != nil { // find if there is already a document
 		recreateDeleted = oldDoc.Deleted && !hasRev
 		if !recreateDeleted && !oldDoc.ValidUpdateRevision(doc) {
 			return "", ErrConflict
 		}
+	}
+
+	if err := tx.storeInlineAttachments(doc); err != nil {
+		return "", err
 	}
 
 	if doc.IsLocalDoc() {
@@ -169,6 +331,7 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		if err != nil {
 			return
 		}
+		tx.markWritten(oldDoc, doc)
 
 		return
 	}
@@ -204,17 +367,16 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 		doc.RevHistory = doc.RevHistory[:1000]
 	}
 
-	if oldDoc != nil {
-		// maintain indices - remove old value
-		for _, index := range tx.Database.Indices() {
-			err := index.DocumentDeleted(ctx, tx, oldDoc)
-			if err != nil {
-				return "", err
-			}
+	// Deleting a document reveals the best conflicting revision, if any.
+	winner := doc
+	if doc.Deleted {
+		winner, err = tx.winnerAfterDelete(oldDoc, doc)
+		if err != nil {
+			return "", err
 		}
 	}
 
-	err = tx.PutRaw(ctx, []byte(doc.ID), doc)
+	err = tx.PutRaw(ctx, []byte(doc.ID), winner)
 	if err != nil {
 		return
 	}
@@ -226,19 +388,15 @@ func (tx *Transaction) PutDocument(ctx context.Context, doc *model.Document) (re
 	_ = tx.putLeaf(doc) // non-critical; leaf is best-effort
 
 	if doc.IsDesignDoc() {
-		err = tx.Database.BuildDesignDocIndices(ctx, tx, doc, true)
+		err = tx.Database.BuildDesignDocIndices(ctx, tx, winner, true)
 		if err != nil {
 			return
 		}
 	}
 
-	// maintain Indices - add new value
-	for _, index := range tx.Database.Indices() {
-		err = index.DocumentStored(ctx, tx, doc)
-		if err != nil {
-			return
-		}
-	}
+	written := tx.markWritten(oldDoc, winner)
+	written.reindex = true
+	written.merged = winner != doc
 
 	return
 }
@@ -271,33 +429,77 @@ func (tx *Transaction) GetDocument(ctx context.Context, docID string) (*model.Do
 		}
 	}
 
-	// Populate _conflicts and augment RevHistory from conflict branches.
+	// Populate _conflicts and the revisions known from conflicting branches.
 	leafRevs := tx.leafRevs(doc.ID)
-	if slices.Contains(leafRevs, doc.Rev) && len(leafRevs) > 1 {
-		knownRevs := make(map[string]bool, len(doc.RevHistory))
-		for _, r := range doc.RevHistory {
-			knownRevs[r] = true
-		}
-
+	if slices.Contains(leafRevs, doc.Rev) {
 		var conflicts []string
 		for _, leafRev := range leafRevs {
 			if leafRev == doc.Rev {
 				continue
 			}
-			conflicts = append(conflicts, leafRev)
-			if leaf, err := tx.getLeaf(doc.ID, leafRev); err == nil {
-				for _, r := range leaf.RevHistory {
-					if !knownRevs[r] {
-						knownRevs[r] = true
-						doc.RevHistory = append(doc.RevHistory, r)
-					}
-				}
+			doc.ConflictRevs = append(doc.ConflictRevs, leafRev)
+			leaf, err := tx.getLeaf(doc.ID, leafRev)
+			if err != nil {
+				return nil, err
+			}
+			doc.ConflictRevs = append(doc.ConflictRevs, leaf.RevHistory...)
+			if !leaf.Deleted {
+				conflicts = append(conflicts, leafRev)
 			}
 		}
-		doc.Data["_conflicts"] = conflicts
+		if len(conflicts) > 0 {
+			doc.Data["_conflicts"] = conflicts
+		}
 	}
 
 	return &doc, nil
+}
+
+// storeInlineAttachments stores the content that attachments of doc may carry,
+// either as base64 or as a reader, updates the reference counts and replaces the
+// entries with stubs.
+func (tx *Transaction) storeInlineAttachments(doc *model.Document) error {
+	found := false
+	for name, att := range doc.Attachments {
+		if att == nil || att.Data == "" && att.Reader == nil {
+			continue
+		}
+		found = true
+		content := io.Reader(att.Reader)
+		if att.Reader == nil {
+			raw, err := base64.StdEncoding.DecodeString(att.Data)
+			if err != nil {
+				return fmt.Errorf("invalid base64 attachment data for %q: %w", name, err)
+			}
+			content = bytes.NewReader(raw)
+		}
+		if att.Encoding == "gzip" {
+			gr, err := gzip.NewReader(content)
+			if err != nil {
+				return fmt.Errorf("gzip open for attachment %q: %w", name, err)
+			}
+			content = gr
+			att.Encoding = "" // store uncompressed; goydb has no gzip storage layer
+		}
+		digest, length, err := tx.Database.storeBlob(content)
+		if err != nil {
+			return fmt.Errorf("store attachment %q: %w", name, err)
+		}
+		// Track the reference count within the transaction.
+		if err := tx.addAttRef(digest); err != nil {
+			return err
+		}
+		// Replace inline entry with a stub.
+		att.Data = ""
+		att.Reader = nil // has to be closed by the caller
+		att.Digest = digest
+		att.Length = length
+		att.Stub = true
+	}
+	if found && doc.Data != nil {
+		doc.Data["_attachments"] = doc.Attachments // without the content
+	}
+	return nil
 }
 
 // PutDocumentForReplication stores a document preserving its existing revision.
@@ -312,14 +514,28 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 		}
 	}()
 
-	oldDoc, err := tx.GetDocument(ctx, doc.ID)
-	if err == nil && oldDoc != nil {
-		oldRev, _ := oldDoc.Revision()
-		newRev, _ := doc.Revision()
-		if oldRev == newRev {
-			return nil // already have this revision
-		}
+	rev, _ := doc.Revision()
+	if gen, hash, ok := strings.Cut(rev, "-"); !ok || hash == "" {
+		return ErrMissingRev
+	} else if _, err := strconv.ParseUint(gen, 10, 31); err != nil {
+		return ErrMissingRev
 	}
+	doc.Rev = rev
+
+	oldDoc, err := tx.GetDocument(ctx, doc.ID)
+	if err != nil {
+		return err
+	}
+	// Nothing to do if the revision is already known. This includes ancestors:
+	// storing them again would turn them into conflicting leaves.
+	if oldDoc != nil && oldDoc.HasRevision(rev) {
+		return nil
+	}
+	if _, ok := tx.written[doc.ID]; ok {
+		return port.ErrAlreadyWritten
+	}
+	written := tx.markWritten(oldDoc, doc)
+	written.merged = true
 
 	// Build RevHistory from _revisions if the peer supplied it.
 	if revsData, ok := doc.Data["_revisions"]; ok {
@@ -345,52 +561,8 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 		doc.RevHistory = []string{doc.Rev}
 	}
 
-	// Handle inline attachment data (base64-encoded) carried by the replicator.
-	// Decode the data, write the blob to disk, update ref-counts, and replace
-	// the inline entry with a proper stub before storing the document.
-	for name, att := range doc.Attachments {
-		if att == nil || att.Data == "" {
-			continue
-		}
-		raw, err := base64.StdEncoding.DecodeString(att.Data)
-		if err != nil {
-			return fmt.Errorf("invalid base64 attachment data for %q: %w", name, err)
-		}
-		if att.Encoding == "gzip" {
-			gr, err := gzip.NewReader(bytes.NewReader(raw))
-			if err != nil {
-				return fmt.Errorf("gzip open for attachment %q: %w", name, err)
-			}
-			raw, err = io.ReadAll(gr)
-			_ = gr.Close()
-			if err != nil {
-				return fmt.Errorf("gzip decompress attachment %q: %w", name, err)
-			}
-			att.Encoding = "" // store uncompressed; goydb has no gzip storage layer
-		}
-		// Compute content-addressed digest.
-		sum := md5.New()
-		sum.Write(raw)
-		digest := hex.EncodeToString(sum.Sum(nil))
-		// Write blob to the content-addressed filesystem location.
-		if err := os.MkdirAll(tx.Database.blobDir(digest), 0755); err != nil {
-			return fmt.Errorf("mkdir for attachment %q: %w", name, err)
-		}
-		blobDest := tx.Database.blobPath(digest)
-		if _, statErr := os.Stat(blobDest); os.IsNotExist(statErr) {
-			if err := os.WriteFile(blobDest, raw, 0644); err != nil {
-				return fmt.Errorf("write attachment blob %q: %w", name, err)
-			}
-		}
-		// Track the reference count within the transaction.
-		if err := incAttRef(tx, digest); err != nil {
-			return err
-		}
-		// Replace inline entry with a stub.
-		att.Data = ""
-		att.Digest = digest
-		att.Length = int64(len(raw))
-		att.Stub = true
+	if err := tx.storeInlineAttachments(doc); err != nil {
+		return err
 	}
 
 	// Build the leaf set in memory.
@@ -398,69 +570,65 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 	// manually, because the bbolt write transaction defers all writes to a
 	// separate commit phase — writes are NOT visible to reads within the
 	// same transaction.
-	committedRevs := tx.leafRevs(doc.ID)
-	leafSet := make(map[string]bool, len(committedRevs)+2)
-	for _, r := range committedRevs {
-		leafSet[r] = true
+	leafSet, err := tx.leaves(doc.ID)
+	if err != nil {
+		return err
 	}
 
 	// If the existing doc predates doc_leaves, retroactively add it as a leaf.
-	if oldDoc != nil && !leafSet[oldDoc.Rev] {
-		leafSet[oldDoc.Rev] = true
-		_ = tx.putLeaf(oldDoc)
+	if oldDoc != nil {
+		if _, ok := leafSet[oldDoc.Rev]; !ok {
+			leafSet[oldDoc.Rev] = oldDoc.Deleted
+			_ = tx.putLeaf(oldDoc)
+		}
 	}
 
 	// Add incoming doc as a new leaf.
-	leafSet[doc.Rev] = true
+	leafSet[doc.Rev] = doc.Deleted
 	_ = tx.putLeaf(doc)
 
 	// Remove any ancestor revisions that were previously leaves
 	// (they now have a child, so they're no longer leaves).
 	for _, ancestorRev := range doc.RevHistory[1:] {
-		if leafSet[ancestorRev] {
+		if _, ok := leafSet[ancestorRev]; ok {
 			delete(leafSet, ancestorRev)
 			tx.deleteLeaf(doc.ID, ancestorRev)
 		}
 	}
 
 	// Recompute the winning revision across all known leaves (in-memory).
-	allRevs := make([]string, 0, len(leafSet))
-	for r := range leafSet {
-		allRevs = append(allRevs, r)
-	}
-	winner := model.WinnerRev(allRevs)
+	winner := model.WinningLeaf(leafSet)
 
 	// Determine the full Document for the winner.
 	var winnerDoc *model.Document
-	if winner == doc.Rev {
+	switch {
+	case winner == doc.Rev:
 		winnerDoc = doc
-	} else {
-		winnerDoc, _ = tx.getLeaf(doc.ID, winner)
+	case oldDoc != nil && winner == oldDoc.Rev:
+		winnerDoc = oldDoc
+	default:
+		winnerDoc, err = tx.getLeaf(doc.ID, winner)
+		if err != nil {
+			return err
+		}
 	}
 
-	// Update docs bucket and indices only when the winner changes.
+	// Even if the winner stays the same the document has to show up in the
+	// changes feed again, otherwise the new leaf would never be replicated.
+	written.current = winnerDoc
+	written.reindex = true
+
+	// Update the docs bucket only when the winner changes.
 	currentWinnerRev := ""
 	if oldDoc != nil {
 		currentWinnerRev = oldDoc.Rev
 	}
-	if winnerDoc != nil && winner != currentWinnerRev {
-		if oldDoc != nil {
-			for _, idx := range tx.Database.Indices() {
-				if err := idx.DocumentDeleted(ctx, tx, oldDoc); err != nil {
-					return err
-				}
-			}
-		}
+	if winner != currentWinnerRev {
 		if err := tx.PutRaw(ctx, []byte(doc.ID), winnerDoc); err != nil {
 			return err
 		}
 		if winnerDoc.IsDesignDoc() {
 			if err := tx.Database.BuildDesignDocIndices(ctx, tx, winnerDoc, true); err != nil {
-				return err
-			}
-		}
-		for _, idx := range tx.Database.Indices() {
-			if err := idx.DocumentStored(ctx, tx, winnerDoc); err != nil {
 				return err
 			}
 		}
@@ -471,7 +639,10 @@ func (tx *Transaction) PutDocumentForReplication(ctx context.Context, doc *model
 
 func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*model.Document, error) {
 	// Get current winner from the docs bucket.
-	oldDoc, err := tx.GetDocument(ctx, docID)
+	oldDoc, err := tx.currentDocument(ctx, docID)
+	if errors.Is(err, port.ErrAlreadyWritten) {
+		return nil, ErrConflict
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -541,26 +712,27 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 		tombstone.RevHistory = tombstone.RevHistory[:1000]
 	}
 
+	if _, ok := tx.written[docID]; ok {
+		return nil, ErrConflict
+	}
+	written := tx.markWritten(oldDoc, tombstone)
+	written.merged = true
+
 	// Update leaves: remove old rev, add tombstone.
 	tx.deleteLeaf(docID, rev)
 	_ = tx.putLeaf(tombstone)
 
 	// Recompute the winner across all remaining leaves.
 	// Re-read committed leaves and apply our pending mutations in memory.
-	committedRevs := tx.leafRevs(docID)
-	leafSet := make(map[string]bool, len(committedRevs)+2)
-	for _, r := range committedRevs {
-		leafSet[r] = true
+	leafSet, err := tx.leaves(docID)
+	if err != nil {
+		return nil, err
 	}
 	// bbolt deferred writes: manually apply our pending changes.
 	delete(leafSet, rev)
 	leafSet[newRev] = true
 
-	allRevs := make([]string, 0, len(leafSet))
-	for r := range leafSet {
-		allRevs = append(allRevs, r)
-	}
-	winner := model.WinnerRev(allRevs)
+	winner := model.WinningLeaf(leafSet)
 
 	// Determine the full Document for the winner.
 	var winnerDoc *model.Document
@@ -570,26 +742,21 @@ func (tx *Transaction) DeleteDocument(ctx context.Context, docID, rev string) (*
 	case oldDoc.Rev:
 		winnerDoc = oldDoc
 	default:
-		winnerDoc, _ = tx.getLeaf(docID, winner)
-	}
-
-	// Update docs bucket and indices if the winner changed.
-	if winnerDoc != nil && winner != oldDoc.Rev {
-		for _, idx := range tx.Database.Indices() {
-			if err := idx.DocumentDeleted(ctx, tx, oldDoc); err != nil {
-				return nil, err
-			}
+		winnerDoc, err = tx.getLeaf(docID, winner)
+		if err != nil {
+			return nil, err
 		}
+	}
+	written.current = winnerDoc
+	written.reindex = true
+
+	// Update the docs bucket if the winner changed.
+	if winner != oldDoc.Rev {
 		if err := tx.PutRaw(ctx, []byte(docID), winnerDoc); err != nil {
 			return nil, err
 		}
 		if winnerDoc.IsDesignDoc() {
 			if err := tx.Database.BuildDesignDocIndices(ctx, tx, winnerDoc, true); err != nil {
-				return nil, err
-			}
-		}
-		for _, idx := range tx.Database.Indices() {
-			if err := idx.DocumentStored(ctx, tx, winnerDoc); err != nil {
 				return nil, err
 			}
 		}

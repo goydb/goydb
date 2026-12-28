@@ -114,6 +114,16 @@ func (l *LocalDB) GetChanges(ctx context.Context, since string, limit int) (*mod
 			Changes: []model.ChangeRev{{Rev: doc.Rev}},
 			Doc:     doc,
 		}
+		// Announce conflicting revisions too, like style=all_docs.
+		leaves, err := db.GetLeaves(ctx, doc.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, leaf := range leaves {
+			if leaf.Rev != doc.Rev {
+				cr.Changes = append(cr.Changes, model.ChangeRev{Rev: leaf.Rev})
+			}
+		}
 		resp.Results = append(resp.Results, cr)
 
 		if doc.LocalSeq > lastSeq {
@@ -158,22 +168,51 @@ func (l *LocalDB) RevsDiff(ctx context.Context, revs map[string][]string) (map[s
 	return result, nil
 }
 
+// GetDoc returns the first of the openRevs that exists, or the winning revision
+// if there are none requested.
 func (l *LocalDB) GetDoc(ctx context.Context, docID string, revs bool, openRevs []string) (*model.Document, error) {
 	db, err := l.db(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if len(openRevs) == 0 {
+		openRevs = []string{""}
+	}
+	for _, rev := range openRevs {
+		doc, err := getRevision(ctx, db, docID, rev, revs)
+		if err != nil || doc != nil {
+			return doc, err
+		}
+	}
+	return nil, fmt.Errorf("document %q not found", docID)
+}
 
+// getRevision returns a leaf revision of the document prepared for replication,
+// the winning one if rev is empty. It returns nil if there is no such leaf.
+func getRevision(ctx context.Context, db port.Database, docID, rev string, revs bool) (*model.Document, error) {
 	doc, err := db.GetDocument(ctx, docID)
-	if err != nil {
+	if err != nil || doc == nil {
 		return nil, err
 	}
-	if doc == nil {
-		return nil, fmt.Errorf("document %q not found", docID)
+	if rev != "" && rev != doc.Rev {
+		doc, err = db.GetLeaf(ctx, docID, rev)
+		if err != nil || doc == nil {
+			return nil, err
+		}
 	}
 
+	if doc.Data == nil {
+		doc.Data = make(map[string]interface{})
+	}
+	doc.Data["_id"] = doc.ID
+	doc.Data["_rev"] = doc.Rev
+	delete(doc.Data, "_conflicts")
+	delete(doc.Data, "_revisions")
 	if revs {
 		doc.Data["_revisions"] = doc.Revisions()
+	}
+	if len(doc.Attachments) > 0 {
+		doc.Data["_attachments"] = doc.Attachments
 	}
 
 	// Inline attachment blobs as base64 so the replicator can carry the data
@@ -200,16 +239,29 @@ func (l *LocalDB) GetDoc(ctx context.Context, docID string, revs bool, openRevs 
 	return doc, nil
 }
 
-// BulkGet fetches multiple documents from local storage by delegating to GetDoc per request.
-// GetDoc already inlines attachment blobs as base64, so no further handling is needed.
+// BulkGet fetches the requested revisions from local storage, including the
+// content of attachments. Revisions that don't exist are skipped.
 func (l *LocalDB) BulkGet(ctx context.Context, docs []port.BulkGetRequest) ([]*model.Document, error) {
+	db, err := l.db(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	var result []*model.Document
 	for _, req := range docs {
-		doc, err := l.GetDoc(ctx, req.ID, true, req.Revs)
-		if err != nil {
-			continue // skip missing docs, same as replicator's GetDoc loop
+		revs := req.Revs
+		if len(revs) == 0 {
+			revs = []string{""}
 		}
-		result = append(result, doc)
+		for _, rev := range revs {
+			doc, err := getRevision(ctx, db, req.ID, rev, true)
+			if err != nil {
+				return nil, err
+			}
+			if doc != nil {
+				result = append(result, doc)
+			}
+		}
 	}
 	return result, nil
 }
@@ -226,22 +278,33 @@ func (l *LocalDB) BulkDocs(ctx context.Context, docs []*model.Document, newEdits
 		return err
 	}
 
-	return db.Transaction(ctx, func(tx port.DatabaseTx) error {
-		for _, doc := range docs {
-			if !newEdits {
-				err := tx.PutDocumentForReplication(ctx, doc)
-				if err != nil {
-					return err
-				}
-			} else {
-				_, err := tx.PutDocument(ctx, doc)
-				if err != nil {
+	if newEdits {
+		return db.Transaction(ctx, func(tx port.DatabaseTx) error {
+			for _, doc := range docs {
+				if _, err := tx.PutDocument(ctx, doc); err != nil {
 					return err
 				}
 			}
+			return nil
+		})
+	}
+
+	// A source may send several leaves of the same document, which can't be
+	// written in a single transaction.
+	for _, batch := range model.UniqueIDBatches(docs) {
+		err := db.Transaction(ctx, func(tx port.DatabaseTx) error {
+			for _, i := range batch {
+				if err := tx.PutDocumentForReplication(ctx, docs[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (l *LocalDB) CreateDB(ctx context.Context) error {

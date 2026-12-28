@@ -56,6 +56,14 @@ func (s *DBCreate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if errors.Is(err, storage.ErrInvalidDatabaseName) {
+		WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, storage.ErrDatabaseExists) { // created concurrently
+		WriteError(w, http.StatusConflict, "Database already exists.")
+		return
+	}
 	if err != nil {
 		WriteError(w, http.StatusInternalServerError, err.Error())
 		return

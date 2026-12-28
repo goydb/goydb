@@ -51,7 +51,7 @@ func (h *JWTAuthHandler) Authenticate(r *http.Request) (*model.Session, bool) {
 		"HS256", "HS384", "HS512",
 		"RS256", "RS384", "RS512",
 		"ES256", "ES384", "ES512",
-	}))
+	}), jwt.WithExpirationRequired())
 	if err != nil || !token.Valid {
 		return nil, false
 	}

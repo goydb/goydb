@@ -60,10 +60,18 @@ func (s *DBViewQueries) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		subReq := httptest.NewRequest("GET", basePath+"?"+params.Encode(), nil)
 		subReq = subReq.WithContext(r.Context())
-		subReq.SetBasicAuth("admin", "secret") // inherit auth from parent request
+		subReq.Header = r.Header.Clone() // authenticate like the parent request
+		subReq.RemoteAddr = r.RemoteAddr
 		subW := httptest.NewRecorder()
 
 		viewHandler.ServeHTTP(subW, subReq)
+
+		if subW.Code != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(subW.Code)
+			w.Write(subW.Body.Bytes()) //nolint:errcheck
+			return
+		}
 
 		results = append(results, subW.Body.Bytes())
 	}

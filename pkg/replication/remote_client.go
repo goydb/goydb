@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/goydb/goydb/pkg/model"
@@ -384,8 +385,13 @@ func (c *RemoteClient) BulkGet(ctx context.Context, docs []port.BulkGetRequest) 
 		for _, d := range r.Docs {
 			if d.OK != nil {
 				out = append(out, c.parseDocumentData(d.OK))
+				continue
 			}
-			// skip missing/error entries
+			// Revisions may disappear in the meantime, but any other error
+			// must not be mistaken for a missing document.
+			if code, _ := d.Error["error"].(string); code != "" && code != "not_found" {
+				return nil, fmt.Errorf("POST _bulk_get failed for %q: %s: %v", r.ID, code, d.Error["reason"])
+			}
 		}
 	}
 	return out, nil
@@ -491,6 +497,17 @@ func (c *RemoteClient) BulkDocs(ctx context.Context, docs []*model.Document, new
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("POST _bulk_docs returned status %d: %s", resp.StatusCode, body)
+	}
+
+	// The status is also successful if documents were rejected. With
+	// new_edits=false CouchDB only returns the ones that failed.
+	var results []port.BulkDocsFailure
+	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+		return fmt.Errorf("failed to decode _bulk_docs response: %w", err)
+	}
+	failures := slices.DeleteFunc(results, func(f port.BulkDocsFailure) bool { return f.Code == "" })
+	if len(failures) > 0 {
+		return &port.BulkDocsError{Failures: failures}
 	}
 	return nil
 }

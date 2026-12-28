@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -138,6 +139,7 @@ func (r *Replicator) Run(ctx context.Context) (*model.ReplicationResult, error) 
 
 		result.DocsRead += batchResult.DocsRead
 		result.DocsWritten += batchResult.DocsWritten
+		result.DocWriteFailures += batchResult.DocWriteFailures
 		result.MissingFound += batchResult.MissingFound
 		result.MissingChecked += batchResult.MissingChecked
 
@@ -405,10 +407,18 @@ func (r *Replicator) replicateBatch(ctx context.Context, since string) (*batchRe
 
 	// Write docs to target
 	err = r.Target.BulkDocs(ctx, docs, false)
-	if err != nil {
+	var bulkErr *port.BulkDocsError
+	if errors.As(err, &bulkErr) && bulkErr.Denied() {
+		// Trying again doesn't help and would block all following changes.
+		// Like CouchDB count the failures and go on.
+		for _, f := range bulkErr.Failures {
+			r.Logger.Warnf(ctx, "target rejected document", "docID", f.ID, "rev", f.Rev, "error", f.Code, "reason", f.Reason)
+		}
+		br.DocWriteFailures = len(bulkErr.Failures)
+	} else if err != nil {
 		return br, since, 0, fmt.Errorf("failed to write docs to target: %w", err)
 	}
-	br.DocsWritten = len(docs)
+	br.DocsWritten = len(docs) - br.DocWriteFailures
 
 	// Ensure writes are durable (CouchDB protocol step 5).
 	if err := r.Target.EnsureFullCommit(ctx); err != nil {

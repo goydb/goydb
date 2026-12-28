@@ -9,6 +9,10 @@ import (
 var ErrNotFound = errors.New("resource not found")
 var ErrConflict = errors.New("rev doesn't match for update")
 
+// ErrAlreadyWritten is returned when a replicated document is written more than
+// once in the same transaction.
+var ErrAlreadyWritten = errors.New("document was already written in this transaction")
+
 type DatabaseEngine interface {
 	Stats() (stats model.DatabaseStats, err error)
 	ReadTransaction(fn func(tx EngineReadTransaction) error) error

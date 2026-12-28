@@ -2,6 +2,7 @@ package port
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/goydb/goydb/pkg/model"
@@ -51,7 +52,8 @@ type ReplicationPeer interface {
 	BulkGet(ctx context.Context, docs []BulkGetRequest) ([]*model.Document, error)
 
 	// BulkDocs writes documents; when newEdits is false, revisions are preserved
-	// Bulk write documents
+	// Bulk write documents. If only some of the documents could not be
+	// written, the error is a *BulkDocsError.
 	BulkDocs(ctx context.Context, docs []*model.Document, newEdits bool) error
 
 	// CreateDB creates the database (for create_target option)
@@ -72,4 +74,37 @@ type ChangeWaiter interface {
 	// cancelled, or timeout elapses, whichever happens first. A timeout
 	// expiring is not an error: callers should just retry GetChanges.
 	WaitForChanges(ctx context.Context, since string, timeout time.Duration) error
+}
+
+// BulkDocsError is returned by ReplicationPeer.BulkDocs if the peer rejected
+// some of the documents. All others have been written.
+type BulkDocsError struct {
+	Failures []BulkDocsFailure
+}
+
+// BulkDocsFailure describes why a document was not written.
+type BulkDocsFailure struct {
+	ID     string `json:"id"`
+	Rev    string `json:"rev"`
+	Code   string `json:"error"`
+	Reason string `json:"reason"`
+}
+
+func (e *BulkDocsError) Error() string {
+	if len(e.Failures) == 0 {
+		return "documents could not be written"
+	}
+	f := e.Failures[0]
+	return fmt.Sprintf("%d document(s) could not be written, first: %q: %s: %s", len(e.Failures), f.ID, f.Code, f.Reason)
+}
+
+// Denied reports whether all documents were rejected by access or validation
+// rules of the peer, which means that trying again doesn't help.
+func (e *BulkDocsError) Denied() bool {
+	for _, f := range e.Failures {
+		if f.Code != "forbidden" && f.Code != "unauthorized" {
+			return false
+		}
+	}
+	return true
 }

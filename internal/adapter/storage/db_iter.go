@@ -131,108 +131,73 @@ func (i *Iterator) First() *model.Document {
 		} else {
 			i.key, v = i.cursor.Last()
 		}
-		for j := 0; j < i.Skip && i.key != nil; j++ {
-			i.key, v = i.cursor.Prev()
-		}
+	} else if i.StartKey != nil {
+		i.key, v = i.cursor.Seek(i.StartKey)
 	} else {
-		if i.StartKey != nil {
-			i.key, v = i.cursor.Seek(i.StartKey)
-		} else {
-			i.key, v = i.cursor.First()
-		}
-		if i.Skip != 0 && i.Continue() {
-			for j := 0; j < i.Skip && i.key != nil; j++ {
-				i.key, v = i.cursor.Next()
-			}
-		}
+		i.key, v = i.cursor.First()
 	}
 
-	if v != nil {
-		for {
-			if i.key == nil {
-				return nil
-			}
-			var doc model.Document
-			i.unmarshalDoc(i.key, v, &doc)
-
-			// skip over all deleted documents
-			if doc.Deleted {
-				if i.Descending {
-					i.key, v = i.cursor.Prev()
-				} else {
-					i.key, v = i.cursor.Next()
-				}
-				continue
-			}
-
-			// skip local docs if requested (same behaviour as Next())
-			if i.SkipLocalDoc && doc.IsLocalDoc() {
-				if i.Descending {
-					i.key, v = i.cursor.Prev()
-				} else {
-					i.key, v = i.cursor.Next()
-				}
-				continue
-			}
-
-			return &doc
+	// Find the first document that isn't skipped. Only documents that would be
+	// returned count towards Skip, otherwise deleted and local documents would
+	// shift the pages.
+	for skipped := 0; i.inRange(); i.key, v = i.advance() {
+		var doc model.Document
+		i.unmarshalDoc(i.key, v, &doc)
+		if !i.visible(&doc) {
+			continue
 		}
+		if skipped < i.Skip {
+			skipped++
+			continue
+		}
+		return &doc
 	}
 
 	return nil
 }
 
-func (i *Iterator) Next() *model.Document {
-	var v []byte
-	var doc model.Document
-	found := false
-
-	advance := func() ([]byte, []byte) {
-		if i.Descending {
-			return i.cursor.Prev()
-		}
-		return i.cursor.Next()
+func (i *Iterator) advance() (key, value []byte) {
+	if i.Descending {
+		return i.cursor.Prev()
 	}
+	return i.cursor.Next()
+}
 
-	for i.key, v = advance(); i.Continue(); i.key, v = advance() {
+// visible reports whether the document should be returned by the iterator.
+func (i *Iterator) visible(doc *model.Document) bool {
+	return (!i.SkipDeleted || !doc.Deleted) &&
+		(!i.SkipDesignDoc || !doc.IsDesignDoc()) &&
+		(!i.SkipLocalDoc || !doc.IsLocalDoc())
+}
+
+func (i *Iterator) Next() *model.Document {
+	for {
+		var v []byte
+		i.key, v = i.advance()
+		if !i.Continue() {
+			return nil
+		}
+		var doc model.Document
 		i.unmarshalDoc(i.key, v, &doc)
-
-		// skip deleted
-		if i.SkipDeleted && doc.Deleted {
+		if !i.visible(&doc) {
 			continue
 		}
-
-		// skip design documents if desired
-		if i.SkipDesignDoc && doc.IsDesignDoc() {
-			continue
-		}
-
-		// skip local documents if desired
-		if i.SkipLocalDoc && doc.IsLocalDoc() {
-			continue
-		}
-
 		// doc found, reduce iter limit
 		if i.Limit != -1 {
 			i.Limit--
 		}
-		found = true
-		break
+		return &doc
 	}
-
-	if !found {
-		return nil
-	}
-
-	return &doc
 }
 
 func (i *Iterator) Continue() bool {
-	if i.key == nil { // last pair
-		return false
-	}
+	// no more limit
+	return i.Limit != 0 && i.inRange()
+}
 
-	if i.Limit == 0 { // no more limit
+// inRange reports whether the current position is within the key range.
+func (i *Iterator) inRange() bool {
+	if i.key == nil { // last pair
 		return false
 	}
 

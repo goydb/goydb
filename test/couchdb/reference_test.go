@@ -81,6 +81,42 @@ func TestRecreateDeletedDocument(t *testing.T) {
 	assert.Equal(t, want, got, "goydb must behave like the reference CouchDB")
 }
 
+// TestDeleteConflictWinner checks which revision is visible after deleting the
+// winner of a conflict.
+func TestDeleteConflictWinner(t *testing.T) {
+	const winner, loser = "1-ffffffffffffffffffffffffffffffff", "1-00000000000000000000000000000000"
+	run := func(r ref) (before, after string) {
+		id := docID()
+		_, err := r.db.BulkDocs(t.Context(), []*model.Document{
+			{ID: id, Rev: winner, Data: map[string]interface{}{"_id": id, "_rev": winner}},
+			{ID: id, Rev: loser, Data: map[string]interface{}{"_id": id, "_rev": loser}},
+		}, false)
+		require.NoError(t, err)
+		before = r.currentRev(t, id)
+		status, _ := r.deleteDoc(t, id, before)
+		require.Equal(t, http.StatusOK, status)
+		after = r.currentRevOrEmpty(t, id)
+		if after != "" {
+			_, _ = r.deleteDoc(t, id, after)
+		}
+		return before, after
+	}
+
+	goydb, stop := startGoydb(t)
+	defer stop()
+	before, after := run(goydb)
+	assert.Equal(t, winner, before)
+	assert.Equal(t, loser, after, "the remaining revision becomes visible")
+
+	refServer := reference(t)
+	if refServer == nil {
+		t.Skip("GOYDB_COUCHDB_URL not set, skipping the comparison against a reference CouchDB")
+	}
+	wantBefore, wantAfter := run(*refServer)
+	assert.Equal(t, wantBefore, before)
+	assert.Equal(t, wantAfter, after)
+}
+
 // runScenario runs the delete-then-recreate sequence in an existing database,
 // using document ids unique to this run.
 func (r ref) runScenario(t *testing.T) scenario {

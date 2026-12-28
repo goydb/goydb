@@ -23,7 +23,8 @@ func (s *DBDocAttachmentDelete) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if _, ok := (Authenticator{Base: s.Base}.DB(w, r, db)); !ok {
+	session, ok := Authenticator{Base: s.Base}.DB(w, r, db)
+	if !ok {
 		return
 	}
 
@@ -37,6 +38,10 @@ func (s *DBDocAttachmentDelete) ServeHTTP(w http.ResponseWriter, r *http.Request
 
 	rev := revFromRequest(r)
 	batch := r.URL.Query().Get("batch") == "ok"
+
+	if writeValidationError(w, validateAttachmentUpdate(r.Context(), db, s.Logger, docID, session)) {
+		return
+	}
 
 	newRev, err := db.DeleteAttachment(r.Context(), docID, attachment, rev)
 	if errors.Is(err, storage.ErrConflict) {

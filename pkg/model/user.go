@@ -1,10 +1,11 @@
 package model
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/subtle"
 	"encoding/hex"
+	"strings"
 
 	"github.com/mitchellh/mapstructure"
 	"golang.org/x/crypto/pbkdf2"
@@ -35,10 +36,13 @@ var (
 func (u User) Session() *Session {
 	s := &Session{
 		Name:  u.Name,
-		Roles: u.Roles,
+		Roles: make([]string, 0, len(u.Roles)),
 	}
-	if s.Roles == nil {
-		s.Roles = make([]string, 0, 1)
+	for _, role := range u.Roles {
+		// System roles such as _admin can never be granted by a user document.
+		if !strings.HasPrefix(role, "_") {
+			s.Roles = append(s.Roles, role)
+		}
 	}
 	return s
 }
@@ -54,7 +58,7 @@ func (u *User) VerifyPassword(password string) (bool, error) {
 		return false, err
 	}
 	dk := pbkdf2.Key([]byte(password), []byte(u.Salt), u.Iterations, userHashIterations, userHash)
-	return bytes.Equal(key, dk), nil
+	return subtle.ConstantTimeCompare(key, dk) == 1, nil
 }
 
 // GeneratePBKDF2 generates a pbkdf in a couchdb compatible fashion

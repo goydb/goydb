@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/goydb/goydb/pkg/model"
 	"github.com/goydb/goydb/pkg/port"
 )
 
@@ -53,6 +54,9 @@ var defaultConfig = map[string]map[string]string{
 	"admins": {},
 }
 
+// adminsSection contains the hashed passwords of server admins by name.
+const adminsSection = "admins"
+
 // RegisterConfigDefaults merges additional default config sections.
 // Called from init() in build-tagged feature files so the config store
 // seed reflects only compiled-in features.
@@ -88,6 +92,7 @@ func NewConfigStore(path string, logger port.Logger) *ConfigStore {
 	if path != "" {
 		if data, err := loadConfigFile(path); err == nil {
 			cs.data = data
+			cs.hashAdminPasswords()
 			return cs
 		}
 		// File absent or unreadable — seed defaults and persist them.
@@ -104,6 +109,37 @@ func NewConfigStore(path string, logger port.Logger) *ConfigStore {
 		}
 	}
 	return cs
+}
+
+// hashAdminPasswords replaces plaintext passwords, which are the result of
+// editing the file or have been stored by an earlier version.
+func (cs *ConfigStore) hashAdminPasswords() {
+	changed := false
+	for name, value := range cs.data[adminsSection] {
+		if value == "" || model.IsHashedAdminPassword(value) {
+			continue
+		}
+		hash, err := model.HashAdminPassword(value)
+		if err != nil {
+			cs.warn("failed to hash admin password", err)
+			continue
+		}
+		cs.data[adminsSection][name] = hash
+		changed = true
+	}
+	if changed {
+		if err := cs.saveUnlocked(); err != nil {
+			cs.warn("config save failed", err)
+		}
+	}
+}
+
+func (cs *ConfigStore) warn(msg string, err error) {
+	if cs.logger != nil {
+		cs.logger.Warnf(context.Background(), msg, "error", err)
+	} else {
+		fmt.Fprintf(os.Stderr, "WARNING: config: %s: %v\n", msg, err)
+	}
 }
 
 // All returns a deep copy of all sections.

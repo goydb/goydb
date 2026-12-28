@@ -83,12 +83,12 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 | GET/POST | `/{db}/_design_docs` | **Yes** | Design-doc listing with POST `keys` body, `include_docs`, `update_seq`, and `_all_docs`-compatible query params |
 | POST | `/{db}/_all_docs/queries` | **Yes** | Multi-query: accepts `queries` array, returns `results` array |
 | POST | `/{db}/_design_docs/queries` | **Yes** | Multi-query for design docs |
-| POST | `/{db}/_bulk_get` | **Yes** | Bulk document retrieval by ID/rev |
+| POST | `/{db}/_bulk_get` | **Yes** | Bulk document retrieval by ID/rev; supports `revs`, `latest`, `attachments`; without `rev` only the winning revision is returned |
 | PUT/POST | `/{db}/_bulk_docs` | **Partially** | Supports `docs`, `new_edits`; `new_edits=false` creates proper conflict leaves in `doc_leaves` bucket with CouchDB-compatible winner selection (highest generation, then lexicographic hash); per-document `error`/`reason` fields returned on conflict or not-found; missing `all_or_nothing` (deprecated) |
 | POST | `/{db}/_find` | **Yes** | Supports `selector`, `limit`, `skip`, `bookmark`, `execution_stats`, `fields` projection, `sort` (asc/desc), `use_index` hint; equality conditions use Mango index when available; `r`, `q`, `conflicts`, `stable`, `update` accepted as single-node no-ops |
-| POST | `/{db}/_index` | **Yes** | Creates Mango (json) index in a design document; returns `result=created` or `result=exists` |
+| POST | `/{db}/_index` | **Yes** | Requires a database admin. Creates Mango (json) index in a design document; returns `result=created` or `result=exists` |
 | GET | `/{db}/_index` | **Yes** | Lists all Mango indexes plus built-in `_all_docs` special index |
-| DELETE | `/{db}/_index/{ddoc}/json/{name}` | **Yes** | Deletes a named Mango index from the design document |
+| DELETE | `/{db}/_index/{ddoc}/json/{name}` | **Yes** | Requires a database admin. Deletes a named Mango index from the design document |
 | POST | `/{db}/_explain` | **Yes** | Returns query plan with index, selector, opts |
 | GET | `/{db}/_shards` | **Yes** | Single shard covering full range |
 | GET | `/{db}/_shards/{docid}` | **Yes** | Returns single shard range and node |
@@ -102,7 +102,7 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 | POST | `/{db}/_nouveau_cleanup` | **Yes** | No-op; returns `{"ok": true}` |
 | GET | `/{db}/_security` | **Yes** | |
 | PUT | `/{db}/_security` | **Yes** | |
-| POST | `/{db}/_purge` | **Yes** | Accepts purge requests; echoes purged revisions (API-compatible, no tombstone removal) |
+| POST | `/{db}/_purge` | **Yes** | Removes leaf revisions permanently, including attachments no other revision uses; server admins only. As in CouchDB, run `_compact` to also remove the data from the database file. `purge_seq` is not tracked |
 | GET | `/{db}/_purged_infos_limit` | **Yes** | Returns default limit of 1000 |
 | PUT | `/{db}/_purged_infos_limit` | **Yes** | Accepts limit; no-op for embedded server |
 | GET | `/{db}/_revs_limit` | **Yes** | |
@@ -139,8 +139,8 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 |--------|----------|--------|-------|
 | HEAD | `/{db}/_design/{ddoc}` | **Yes** | |
 | GET | `/{db}/_design/{ddoc}` | **Yes** | |
-| PUT | `/{db}/_design/{ddoc}` | **Yes** | |
-| DELETE | `/{db}/_design/{ddoc}` | **Yes** | |
+| PUT | `/{db}/_design/{ddoc}` | **Yes** | Requires a database admin. |
+| DELETE | `/{db}/_design/{ddoc}` | **Yes** | Requires a database admin. |
 | COPY | `/{db}/_design/{ddoc}` | **Yes** | Copies source to destination specified in `Destination` header |
 | HEAD | `/{db}/_design/{ddoc}/{attname}` | **Yes** | Returns `ETag`, `Content-Type`, `Content-Length`; no body |
 | GET | `/{db}/_design/{ddoc}/{attname}` | **Yes** | Returns attachment binary with `ETag` and `Content-Length`; accepts `rev` query param; supports HTTP Range requests |
@@ -184,7 +184,7 @@ Legend: **Yes** = fully implemented · **Partially** = implemented with gaps (se
 | GET | `/{db}/_partition/{partition}` | **Yes** | Returns partition info (doc_count, sizes) |
 | GET | `/{db}/_partition/{partition}/_all_docs` | **Yes** | Lists docs scoped to partition key prefix |
 | GET | `/{db}/_partition/{partition}/_design/{ddoc}/_view/{view}` | **Yes** | Delegates to view handler with partition doc ID bounds |
-| POST | `/{db}/_partition/{partition}/_find` | **Yes** | Mango find filtered to partition |
+| POST | `/{db}/_partition/{partition}/_find` | **Yes** | Mango find scoped to partition; same options as `/{db}/_find` |
 | POST | `/{db}/_partition/{partition}/_explain` | **Yes** | Explain query plan for partition query |
 
 ---

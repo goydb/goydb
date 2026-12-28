@@ -72,3 +72,9 @@ func getRemoteAddr(r *http.Request) string {
 	}
 	return r.RemoteAddr
 }
+
+// Unwrap gives http.ResponseController access to the original writer, which is
+// required to flush streaming responses.
+func (w *responseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}

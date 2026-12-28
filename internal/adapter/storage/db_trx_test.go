@@ -540,15 +540,13 @@ func TestDeleteDocument_ConflictLeaf(t *testing.T) {
 	assert.True(t, tombstone.Deleted)
 	assert.NotEqual(t, "1-aaa", tombstone.Rev, "tombstone should have a new rev")
 
-	// The tombstone has gen 2, which beats "1-zzz" (gen 1) by CouchDB's
-	// deterministic winner rule.  So the docs-bucket winner changes to the
-	// tombstone.  This matches CouchDB semantics — in practice users first
-	// advance the winning branch, then delete the loser.
+	// The tombstone has gen 2, but CouchDB sorts leaves by {not deleted, rev}
+	// (couch_doc:to_doc_info_path), so the live "1-zzz" keeps winning.
 	doc, err := db.GetDocument(ctx, "doc1")
 	require.NoError(t, err)
 	require.NotNil(t, doc)
-	assert.Equal(t, tombstone.Rev, doc.Rev)
-	assert.True(t, doc.Deleted)
+	assert.Equal(t, "1-zzz", doc.Rev)
+	assert.False(t, doc.Deleted)
 
 	// Leaves should include the tombstone and the old winner.
 	leaves, err := db.GetLeaves(ctx, "doc1")
