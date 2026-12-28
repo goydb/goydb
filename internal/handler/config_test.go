@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -230,7 +229,7 @@ func TestConfigPersistence(t *testing.T) {
 	buildServer := func() (*client.Client, func()) {
 		s, err := storage.Open(dir, storage.WithLogger(logger.NewNoLog()))
 		require.NoError(t, err)
-		r := mux.NewRouter()
+		r := NewRouter()
 		err = Router{Storage: s, SessionStore: store, Admins: admins, Replication: &service.Replication{Storage: s, Logger: logger.NewNoLog()}, Logger: logger.NewNoLog()}.Build(r)
 		require.NoError(t, err)
 		ts := httptest.NewServer(r)

@@ -3,10 +3,10 @@ package storage
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 
+	"github.com/goydb/goydb/internal/datadir"
 	"github.com/goydb/goydb/pkg/port"
 )
 
@@ -87,12 +87,15 @@ func Open(path string, options ...StorageOption) (*Storage, error) {
 
 func (s *Storage) Path() string { return s.path }
 
+// dir returns the directory that contains all files of the storage.
+func (s *Storage) dir() datadir.Dir { return datadir.Dir(s.path) }
+
 func (s *Storage) String() string {
 	return "<Storage path=" + s.path + ">"
 }
 
 func (s *Storage) ReloadDatabases(ctx context.Context) error {
-	files, err := os.ReadDir(s.path)
+	files, err := s.dir().ReadDir()
 	if err != nil {
 		return err
 	}

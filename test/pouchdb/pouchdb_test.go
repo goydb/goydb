@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -63,7 +62,7 @@ func TestPouchDBCompat(t *testing.T) {
 	go controller.Task{Storage: s, Logger: log}.Run(taskCtx)
 
 	store := sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough"))
-	r := mux.NewRouter()
+	r := handler.NewRouter()
 	err = handler.Router{
 		Storage:      s,
 		SessionStore: store,

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/goydb/goydb/internal/adapter/index"
+	"github.com/goydb/goydb/internal/datadir"
 	"github.com/goydb/goydb/pkg/model"
 	"github.com/goydb/goydb/pkg/port"
 )
@@ -93,10 +94,11 @@ func (d *Database) BuildFnIndices(ctx context.Context, tx port.EngineWriteTransa
 		if searchIndexFactory == nil {
 			return fmt.Errorf("search index support not compiled in (build with default tags to enable)")
 		}
-		if !filepath.IsLocal(ddfn.String() + indexExt) {
-			return fmt.Errorf("invalid search index name %q", ddfn.String())
+		indexPath, err := d.searchIndexPath(ddfn.String())
+		if err != nil {
+			return fmt.Errorf("invalid search index name: %w", err)
 		}
-		disu = searchIndexFactory(ddfn, d.viewEngines, d.searchIndexPath(ddfn.String()), d.logger.With("index", ddfn.String()))
+		disu = searchIndexFactory(ddfn, d.viewEngines, indexPath, d.logger.With("index", ddfn.String()))
 	case model.MangoFn:
 		disu = index.NewMangoIndex(ddfn, d.logger.With("index", ddfn.String()))
 	default:
@@ -163,6 +165,6 @@ func (d *Database) SearchDocuments(ctx context.Context, ddfn *model.DesignDocFn,
 	return si.SearchDocuments(ctx, ddfn, sq)
 }
 
-func (d *Database) searchIndexPath(name string) string {
-	return filepath.Join(d.databaseDir, SearchDir, name+indexExt)
+func (d *Database) searchIndexPath(name string) (string, error) {
+	return datadir.Dir(filepath.Join(string(d.databaseDir), SearchDir)).Path(name + indexExt)
 }

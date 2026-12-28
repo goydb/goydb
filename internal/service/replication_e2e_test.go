@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -768,7 +767,7 @@ func startRemotePeerServer(t *testing.T, stor *storage.Storage, dbName string) *
 	t.Helper()
 	log := logger.NewNoLog()
 
-	r := mux.NewRouter()
+	r := handler.NewRouter()
 	err := handler.Router{
 		Storage:      stor,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),
@@ -799,7 +798,7 @@ func startRemoteUnixPeerServer(t *testing.T, stor *storage.Storage, dbName strin
 	t.Helper()
 	log := logger.NewNoLog()
 
-	r := mux.NewRouter()
+	r := handler.NewRouter()
 	err := handler.Router{
 		Storage:      stor,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),

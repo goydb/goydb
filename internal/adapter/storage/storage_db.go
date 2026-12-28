@@ -4,20 +4,19 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"os"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/goydb/goydb/internal/adapter/index"
+	"github.com/goydb/goydb/internal/datadir"
 	"github.com/goydb/goydb/pkg/model"
 	"github.com/goydb/goydb/pkg/port"
 )
 
 type Database struct {
 	name        string
-	databaseDir string
+	databaseDir datadir.Dir
 	db          port.DatabaseEngine
 
 	// writeMu serializes write transactions. The engines collect the writes of
@@ -147,10 +146,17 @@ func (s *Storage) CreateDatabase(ctx context.Context, name string, args ...map[s
 		return nil, fmt.Errorf("%w: %q", ErrUnknownEngine, engineName)
 	}
 
-	databaseDir := path.Join(s.path, name+".d")
+	databaseDir, err := s.dir().Sub(name + ".d")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidDatabaseName, err)
+	}
+	databasePath, err := s.dir().Path(name)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidDatabaseName, err)
+	}
 
 	s.logger.Debugf(ctx, "opening database", "engine", engineName)
-	db, err := factory(path.Join(s.path, name))
+	db, err := factory(databasePath)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +226,7 @@ func (s *Storage) DeleteDatabase(ctx context.Context, name string) error {
 			return err
 		}
 
-		if err := os.RemoveAll(db.databaseDir); err != nil && !os.IsNotExist(err) {
+		if err := s.dir().RemoveAll(name + ".d"); err != nil {
 			return err
 		}
 
@@ -234,19 +240,19 @@ func (s *Storage) DeleteDatabase(ctx context.Context, name string) error {
 		// instead of going through the (nonexistent) engine. Covers the
 		// main file plus any sidecar files sharing its prefix (e.g. a
 		// SQLite engine's -wal/-shm/-journal files).
-		entries, err := os.ReadDir(s.path)
+		entries, err := s.dir().ReadDir()
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
 			n := e.Name()
 			if n == b.fileName || strings.HasPrefix(n, b.fileName+"-") {
-				if err := os.RemoveAll(path.Join(s.path, n)); err != nil {
+				if err := s.dir().RemoveAll(n); err != nil {
 					return err
 				}
 			}
 		}
-		if err := os.RemoveAll(path.Join(s.path, name+".d")); err != nil && !os.IsNotExist(err) {
+		if err := s.dir().RemoveAll(name + ".d"); err != nil {
 			return err
 		}
 

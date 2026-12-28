@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"time"
 
@@ -93,7 +94,9 @@ func Open(path string, opts ...Option) (*DB, error) {
 		opt(&cfg)
 	}
 
-	dsn := "file:" + path + ".sqlite3" +
+	// SQLite decodes the path of the URI, so characters like % and ? have to be
+	// escaped.
+	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + ".sqlite3" +
 		"?_pragma=journal_mode(WAL)" +
 		// NORMAL is SQLite's own recommended setting for WAL mode: it only
 		// fsyncs at checkpoints rather than after every commit, which matters

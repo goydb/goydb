@@ -8,7 +8,6 @@ import (
 	"path"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
 	"github.com/goydb/goydb/internal/adapter/logger"
 	"github.com/goydb/goydb/internal/adapter/storage"
@@ -33,7 +32,7 @@ func setupBrokenDBTest(t *testing.T) (*client.Client, func()) {
 	s, err := storage.Open(dir, storage.WithLogger(log))
 	require.NoError(t, err, "an unopenable database file must not fail Storage.Open")
 
-	r := mux.NewRouter()
+	r := NewRouter()
 	err = Router{
 		Storage:      s,
 		SessionStore: sessions.NewCookieStore([]byte("test-secret-32-bytes-long-enough")),

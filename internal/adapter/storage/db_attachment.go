@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/goydb/goydb/internal/datadir"
 	"github.com/goydb/goydb/pkg/model"
 	"github.com/goydb/goydb/pkg/port"
 	"gopkg.in/mgo.v2/bson"
@@ -28,25 +30,47 @@ func validDigest(digest string) bool {
 	return len(h) == 2*md5.Size && strings.Trim(h, "0123456789abcdef") == ""
 }
 
-// blobDir returns the two-level directory for a content-addressed blob.
-func (d *Database) blobDir(digest string) string {
+// blobName returns the name of a content-addressed blob within the attachment
+// directory.
+func blobName(digest string) (string, error) {
+	if !validDigest(digest) {
+		return "", ErrNotFound
+	}
 	h := digestHex(digest)
-	return filepath.Join(d.databaseDir, AttachmentDir, h[0:2], h[2:4])
+	return filepath.Join(h[0:2], h[2:4], h[4:]), nil
 }
 
-// blobPath returns the full filesystem path for a content-addressed blob. The
-// digest has to be valid, see validDigest.
-func (d *Database) blobPath(digest string) string {
-	h := digestHex(digest)
-	return filepath.Join(d.databaseDir, AttachmentDir, h[0:2], h[2:4], h[4:])
+// attachments returns the directory of the attachments.
+func (d *Database) attachments() datadir.Dir {
+	return datadir.Dir(filepath.Join(string(d.databaseDir), AttachmentDir))
 }
 
 // AttachmentReader opens the blob file for the given MD5 hex digest.
 func (d *Database) AttachmentReader(digest string) (io.ReadCloser, error) {
-	if !validDigest(digest) {
-		return nil, ErrNotFound
+	name, err := blobName(digest)
+	if err != nil {
+		return nil, err
 	}
-	return os.Open(d.blobPath(digest))
+	root, err := d.attachments().Open()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close() //nolint:errcheck
+	return root.Open(name)
+}
+
+// removeBlob deletes the blob file for the given digest.
+func (d *Database) removeBlob(digest string) error {
+	name, err := blobName(digest)
+	if err != nil {
+		return err
+	}
+	root, err := d.attachments().Open()
+	if err != nil {
+		return err
+	}
+	defer root.Close() //nolint:errcheck
+	return root.Remove(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -111,47 +135,61 @@ func decAttRef(tx port.EngineWriteTransaction, digest string) (int64, error) {
 
 // stagedBlob is attachment content that isn't at its final location yet.
 type stagedBlob struct {
-	path   string
+	root   *os.Root
+	name   string
 	digest string
 	length int64
 }
 
 // stageBlob writes content to a temporary file. The caller has to discard it.
 func (d *Database) stageBlob(content io.Reader) (*stagedBlob, error) {
-	tmpDir := filepath.Join(d.databaseDir, AttachmentDir, "tmp")
-	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		return nil, err
-	}
-	tmpFile, err := os.CreateTemp(tmpDir, "att-*")
+	root, err := d.attachments().Create()
 	if err != nil {
 		return nil, err
 	}
-	b := &stagedBlob{path: tmpFile.Name()}
-
-	sum := md5.New()
-	b.length, err = io.Copy(tmpFile, io.TeeReader(content, sum))
-	if cerr := tmpFile.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
+	b := &stagedBlob{root: root, name: filepath.Join("tmp", "att-"+rand.Text())}
+	if err := b.write(content); err != nil {
 		b.discard()
 		return nil, err
 	}
-	b.digest = hex.EncodeToString(sum.Sum(nil))
 	return b, nil
 }
 
-// discard removes the temporary file. It's a no-op after publishBlob.
-func (b *stagedBlob) discard() { _ = os.Remove(b.path) }
-
-// publishBlob moves the blob to its content-addressed location. This has to
-// happen in the transaction that stores the reference to it, otherwise Purge
-// could remove it in between.
-func (d *Database) publishBlob(b *stagedBlob) error {
-	if err := os.MkdirAll(d.blobDir(b.digest), 0755); err != nil {
+func (b *stagedBlob) write(content io.Reader) error {
+	if err := b.root.MkdirAll("tmp", 0755); err != nil {
 		return err
 	}
-	return os.Rename(b.path, d.blobPath(b.digest))
+	f, err := b.root.OpenFile(b.name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	sum := md5.New()
+	b.length, err = io.Copy(f, io.TeeReader(content, sum))
+	b.digest = hex.EncodeToString(sum.Sum(nil))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// discard removes the temporary file, if the blob hasn't been published.
+func (b *stagedBlob) discard() {
+	_ = b.root.Remove(b.name)
+	_ = b.root.Close()
+}
+
+// publish moves the blob to its content-addressed location. This has to happen
+// in the transaction that stores the reference to it, otherwise Purge could
+// remove it in between.
+func (b *stagedBlob) publish() error {
+	name, err := blobName(b.digest)
+	if err != nil {
+		return err
+	}
+	if err := b.root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		return err
+	}
+	return b.root.Rename(b.name, name)
 }
 
 // storeBlob writes content to its content-addressed location.
@@ -161,7 +199,7 @@ func (d *Database) storeBlob(content io.Reader) (digest string, length int64, er
 		return "", 0, err
 	}
 	defer b.discard()
-	return b.digest, b.length, d.publishBlob(b)
+	return b.digest, b.length, b.publish()
 }
 
 func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.Attachment) (string, error) {
@@ -190,7 +228,7 @@ func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.A
 			return ErrNotFound
 		}
 
-		if err := d.publishBlob(blob); err != nil {
+		if err := blob.publish(); err != nil {
 			return err
 		}
 
@@ -228,7 +266,7 @@ func (d *Database) PutAttachment(ctx context.Context, docID string, att *model.A
 
 	// Post-commit: remove the old blob if its ref count hit 0.
 	if oldDigestToClean != "" {
-		_ = os.Remove(d.blobPath(oldDigestToClean))
+		_ = d.removeBlob(oldDigestToClean)
 	}
 
 	return rev, nil
@@ -277,7 +315,7 @@ func (d *Database) DeleteAttachment(ctx context.Context, docID, name, clientRev 
 
 	// Post-commit: remove the blob file if no references remain.
 	if blobToRemove != "" {
-		_ = os.Remove(d.blobPath(blobToRemove))
+		_ = d.removeBlob(blobToRemove)
 	}
 
 	return rev, nil
@@ -313,6 +351,43 @@ func (d *Database) GetAttachment(ctx context.Context, docID, name string) (*mode
 // Migration: per-document path → content-addressed path.
 // ---------------------------------------------------------------------------
 
+type attEntry struct {
+	docID   string
+	attName string
+	digest  string
+}
+
+// moveAttachments moves the files of the old layout.
+func (d *Database) moveAttachments(entries []attEntry) error {
+	root, err := d.attachments().Open()
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close() //nolint:errcheck
+
+	for _, entry := range entries {
+		oldName := filepath.Join(entry.docID, entry.attName)
+		if _, err := root.Stat(oldName); err != nil {
+			// Already migrated, never existed on disk, or not a valid name.
+			continue
+		}
+		newName, err := blobName(entry.digest)
+		if err != nil {
+			return err
+		}
+		if err := root.MkdirAll(filepath.Dir(newName), 0755); err != nil {
+			return err
+		}
+		// Rename atomically replaces the destination; safe even when
+		// multiple entries share the same digest (same content).
+		_ = root.Rename(oldName, newName)
+	}
+	return nil
+}
+
 // migrateAttachments moves existing attachment blobs from the old layout
 // ({dbdir}/attachments/{docID}/{filename}) to the content-addressed layout
 // ({dbdir}/attachments/{digest[0:2]}/{digest[2:4]}/{digest[4:]}) and builds
@@ -333,11 +408,6 @@ func (d *Database) migrateAttachments(ctx context.Context) error {
 	}
 
 	// Collect all attachment metadata from stored documents.
-	type attEntry struct {
-		docID   string
-		attName string
-		digest  string
-	}
 	var entries []attEntry
 	err := d.db.ReadTransaction(func(tx port.EngineReadTransaction) error {
 		cursor := tx.Cursor(model.DocsBucket)
@@ -364,20 +434,8 @@ func (d *Database) migrateAttachments(ctx context.Context) error {
 	}
 
 	// Move files from the old path to the digest path.
-	for _, entry := range entries {
-		oldPath := filepath.Join(d.databaseDir, AttachmentDir, entry.docID, entry.attName)
-		newPath := d.blobPath(entry.digest)
-
-		if _, statErr := os.Stat(oldPath); os.IsNotExist(statErr) {
-			// Already migrated or never existed on disk.
-			continue
-		}
-		if err := os.MkdirAll(d.blobDir(entry.digest), 0755); err != nil {
-			return err
-		}
-		// os.Rename atomically replaces the destination; safe even when
-		// multiple entries share the same digest (same content).
-		_ = os.Rename(oldPath, newPath)
+	if err := d.moveAttachments(entries); err != nil {
+		return err
 	}
 
 	// Count references per digest, then write att_refs and the sentinel in a
