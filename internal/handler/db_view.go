@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -236,25 +237,30 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var total int
-	var err error
 
-	if boolOption("reduce", true, options) {
+	designDoc, err := db.GetDocument(r.Context(), docID)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if designDoc == nil || designDoc.Deleted {
+		WriteError(w, http.StatusNotFound, "missing")
+		return
+	}
+	view, ok := designDoc.View(ddfn.FnName)
+	if !ok {
+		WriteError(w, http.StatusNotFound, fmt.Sprintf("unknown view function name: %q", ddfn.FnName))
+		return
+	}
+
+	// Views without a reduce function return all of their rows.
+	if view.ReduceFn != "" && boolOption("reduce", true, options) {
 		var docs map[interface{}]interface{}
 		err = db.ReadTransaction(r.Context(), func(tx port.DatabaseReadTx) error {
-			designDoc, err := tx.GetDocument(r.Context(), docID)
-			if err != nil {
-				return err
-			}
-
-			view, ok := designDoc.View(ddfn.FnName)
-			if ok {
-				docs, total, err = controller.DesignDoc{
-					DB: db,
-				}.ReduceDocs(r.Context(), tx, idx, q, view)
-			} else {
-				err = fmt.Errorf("unknown view function name: %q", ddfn.FnName)
-			}
-
+			var err error
+			docs, total, err = controller.DesignDoc{
+				DB: db,
+			}.ReduceDocs(r.Context(), tx, idx, q, view)
 			return err
 		})
 		if err != nil {
@@ -263,43 +269,13 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		rows := make([]Rows, 0, len(docs))
-		var noneReducerDocs []*model.Document // docs from None reducer for include_docs
 		for key, value := range docs {
-			var row Rows
+			// Reducers may return a document that carries the reduced key,
+			// since keys like arrays can't be used as key of a map.
 			if doc, ok := value.(*model.Document); ok {
-				row.ID = doc.ID
-				row.Key = doc.Key
-				row.Value = doc.Value
-				if q.IncludeDocs {
-					noneReducerDocs = append(noneReducerDocs, doc)
-				}
-			} else {
-				row.Key = key
-				row.Value = value
+				key, value = doc.Key, doc.Value
 			}
-			rows = append(rows, row)
-		}
-
-		// Enrich and attach docs for include_docs=true (None reducer path).
-		if q.IncludeDocs && len(noneReducerDocs) > 0 {
-			if enrichErr := db.EnrichDocuments(r.Context(), noneReducerDocs); enrichErr != nil {
-				WriteError(w, http.StatusInternalServerError, enrichErr.Error())
-				return
-			}
-			enriched := make(map[string]*model.Document, len(noneReducerDocs))
-			for _, d := range noneReducerDocs {
-				enriched[d.ID] = d
-			}
-			for i := range rows {
-				if d, ok := enriched[rows[i].ID]; ok && d.Data != nil {
-					rows[i].Doc = d.Data
-					rows[i].Doc["_id"] = d.ID
-					rows[i].Doc["_rev"] = d.Rev
-					if d.Deleted {
-						rows[i].Doc["_deleted"] = d.Deleted
-					}
-				}
-			}
+			rows = append(rows, Rows{Key: key, Value: value})
 		}
 
 		// Filter to requested keys if provided.
@@ -317,6 +293,8 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return model.ViewKeyCmp(rows[i].Key, rows[j].Key) < 0
 			})
 		}
+
+		rows = paginate(rows, q.Skip, q.Limit)
 
 		response := buildViewResponse(rows, total, q, db, r)
 
@@ -412,25 +390,16 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Sort result rows.
 		if q.ViewDescending && len(q.ViewKeys) == 0 {
 			sort.SliceStable(docList, func(i, j int) bool {
-				return model.ViewKeyCmp(docList[i].Key, docList[j].Key) > 0
+				return compareViewRows(docList[i], docList[j]) > 0
 			})
 		} else {
 			sort.SliceStable(docList, func(i, j int) bool {
-				return model.ViewKeyCmp(docList[i].Key, docList[j].Key) < 0
+				return compareViewRows(docList[i], docList[j]) < 0
 			})
 		}
 
 		// Apply skip and limit after sort so they operate on correctly ordered results.
-		if q.Skip > 0 {
-			if int(q.Skip) >= len(docList) {
-				docList = nil
-			} else {
-				docList = docList[q.Skip:]
-			}
-		}
-		if q.Limit > 0 && int(q.Limit) < len(docList) {
-			docList = docList[:q.Limit]
-		}
+		docList = paginate(docList, q.Skip, q.Limit)
 
 		rows := make([]Rows, len(docList))
 		for i, doc := range docList {
@@ -452,6 +421,14 @@ func (s *DBView) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(response) // nolint: errcheck
 	}
+}
+
+// compareViewRows orders rows by key and, if equal, by document ID.
+func compareViewRows(a, b *model.Document) int {
+	if c := model.ViewKeyCmp(a.Key, b.Key); c != 0 {
+		return c
+	}
+	return strings.Compare(a.ID, b.ID)
 }
 
 // buildViewResponse constructs a ViewResponse honoring sorted and update_seq flags.

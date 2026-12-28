@@ -224,8 +224,8 @@ func TestParseViewQueryOptions(t *testing.T) {
 		if q.Skip != 0 {
 			t.Errorf("Skip = %d, want 0", q.Skip)
 		}
-		if q.Limit != 100 {
-			t.Errorf("Limit = %d, want 100", q.Limit)
+		if q.Limit != noLimit {
+			t.Errorf("Limit = %d, want no limit", q.Limit)
 		}
 		if q.IncludeDocs {
 			t.Error("IncludeDocs should default to false")
