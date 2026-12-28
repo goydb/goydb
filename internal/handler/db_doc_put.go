@@ -200,7 +200,7 @@ func (s *DBDocPut) readAttachments(doc map[string]interface{}, parts *multipart.
 		}
 		if _, ok := raw["data"]; ok {
 			// Check it here to tell invalid requests from other errors.
-			var content io.Reader = base64.NewDecoder(base64.StdEncoding, strings.NewReader(att.Data))
+			content := io.Reader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(att.Data)))
 			if att.Encoding == "gzip" {
 				if content, err = gzip.NewReader(content); err != nil {
 					return nil, cleanup, fmt.Errorf("bad gzip in attachment %s: %w", name, err)
