@@ -121,7 +121,8 @@ func (i *ExternalSearchIndex) Ensure(ctx context.Context, tx port.EngineWriteTra
 	}
 
 	// needs to be opened
-	index, err := bleve.Open(i.path)
+	// Without a timeout this waits forever if another index uses the files.
+	index, err := bleve.OpenUsing(i.path, map[string]interface{}{"bolt_timeout": "1s"})
 	if err != nil {
 		return fmt.Errorf("failed to open search index %q: %w", i.path, err)
 	}
